@@ -1,0 +1,9 @@
+<resources>
+  <string name="app_name">Hello Simu</string>
+  <string name="title">Bonjour depuis un APK</string>
+  <string name="hint">Ton prénom</string>
+  <string name="go">Valider</string>
+  <color name="brand">#FF1E6B52</color>
+  <color name="bg">#FFF4F1EA</color>
+  <dimen name="pad">16dp</dimen>
+</resources>
