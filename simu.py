@@ -25,26 +25,40 @@ def read_chunk_header(buf, off):
 # ---------- 1. Le pool de chaînes (partagé par le XML binaire et resources.arsc)
 
 def read_string_pool(buf, off):
-    _, header_size, _ = struct.unpack_from('<HHI', buf, off)
+    _, header_size, chunk_size = read_chunk_header(buf, off)
+    end = off + chunk_size
     count, _, flags, strings_start, _ = struct.unpack_from('<IIIII', buf, off + 8)
+    if count > (chunk_size - header_size) // 4:
+        raise ValueError('pool de chaînes : trop de chaînes annoncées')
     utf8 = flags & 0x100
     offsets = struct.unpack_from(f'<{count}I', buf, off + header_size)
     base = off + strings_start
-    out = []
+    # Un APK piégé peut faire pointer des milliers d'entrées vers la même longue
+    # chaîne : chaque position n'est décodée qu'une fois, et le total décodé est
+    # plafonné, sinon quelques Mo suffiraient à remplir la mémoire.
+    decoded, budget, out = {}, MAX_FILE, []
     for o in offsets:
-        p = base + o
-        if utf8:
-            # deux longueurs (en caractères puis en octets), 1 ou 2 octets chacune
-            for _ in range(2):
-                n = buf[p]; p += 1
-                if n & 0x80:
-                    n = ((n & 0x7F) << 8) | buf[p]; p += 1
-            out.append(buf[p:p + n].decode('utf-8', 'replace'))
-        else:
-            n = struct.unpack_from('<H', buf, p)[0]; p += 2
-            if n & 0x8000:
-                n = ((n & 0x7FFF) << 16) | struct.unpack_from('<H', buf, p)[0]; p += 2
-            out.append(buf[p:p + 2 * n].decode('utf-16-le', 'replace'))
+        if o not in decoded:
+            p = base + o
+            if utf8:
+                # deux longueurs (en caractères puis en octets), 1 ou 2 octets chacune
+                for _ in range(2):
+                    n = buf[p]; p += 1
+                    if n & 0x80:
+                        n = ((n & 0x7F) << 8) | buf[p]; p += 1
+                size, encoding = n, 'utf-8'
+            else:
+                n = struct.unpack_from('<H', buf, p)[0]; p += 2
+                if n & 0x8000:
+                    n = ((n & 0x7FFF) << 16) | struct.unpack_from('<H', buf, p)[0]; p += 2
+                size, encoding = 2 * n, 'utf-16-le'
+            if p + size > end:
+                raise ValueError('pool de chaînes : chaîne hors du bloc')
+            budget -= size
+            if budget < 0:
+                raise ValueError('pool de chaînes : trop de texte à décoder')
+            decoded[o] = buf[p:p + size].decode(encoding, 'replace')
+        out.append(decoded[o])
     return out
 
 # ---------- 2. Les valeurs typées (Res_value)

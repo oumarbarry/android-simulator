@@ -33,3 +33,20 @@ evil = {'tag': '<img src=x onerror=alert(1)>', 'attrs': {'layout_weight': 'x'}, 
 html_out = simu.render(loop, evil)
 assert '<img' not in html_out, html_out
 print('ok (APK piégés)')
+
+# Pool de chaînes piégé : 100 000 entrées vers la même chaîne, une chaîne hors du bloc.
+def pool(count, offsets, strings_blob):
+    header = 28
+    start = header + 4 * count
+    body = struct.pack(f'<{count}I', *offsets) + strings_blob
+    return struct.pack('<HHIIIIII', 0x0001, header, header + len(body), count, 0, 0x100, start, 0) + body
+
+same = pool(100_000, [0] * 100_000, bytes([3, 3]) + b'abc\0')
+assert simu.read_string_pool(same, 0)[-1] == 'abc'
+outside = pool(1, [0], bytes([0x7F, 0x7F]) + b'abc')
+try:
+    simu.read_string_pool(outside, 0)
+    raise AssertionError('une chaîne hors du bloc aurait dû être refusée')
+except ValueError:
+    pass
+print('ok (pool de chaînes piégé)')
