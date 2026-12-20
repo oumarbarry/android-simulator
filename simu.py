@@ -18,13 +18,25 @@ MAX_REF_HOPS = 20
 
 def read_chunk_header(buf, off):
     ctype, header_size, size = struct.unpack_from('<HHI', buf, off)
-    if size < 8 or header_size < 8:
+    if size < 8 or header_size < 8 or header_size > size or size > len(buf) - off:
         raise ValueError(f'bloc invalide à l’octet {off}')  # sinon boucle infinie
     return ctype, header_size, size
 
 # ---------- 1. Le pool de chaînes (partagé par le XML binaire et resources.arsc)
 
-def read_string_pool(buf, off):
+class Budget:
+    """Texte qu'on accepte de décoder pour tout un APK, tous blocs confondus."""
+
+    def __init__(self, limit=MAX_FILE):
+        self.left = limit
+
+    def spend(self, n):
+        self.left -= n
+        if self.left < 0:
+            raise ValueError('APK : trop de texte à décoder')
+
+
+def read_string_pool(buf, off, budget):
     _, header_size, chunk_size = read_chunk_header(buf, off)
     end = off + chunk_size
     count, _, flags, strings_start, _ = struct.unpack_from('<IIIII', buf, off + 8)
@@ -34,9 +46,9 @@ def read_string_pool(buf, off):
     offsets = struct.unpack_from(f'<{count}I', buf, off + header_size)
     base = off + strings_start
     # Un APK piégé peut faire pointer des milliers d'entrées vers la même longue
-    # chaîne : chaque position n'est décodée qu'une fois, et le total décodé est
-    # plafonné, sinon quelques Mo suffiraient à remplir la mémoire.
-    decoded, budget, out = {}, MAX_FILE, []
+    # chaîne : chaque position n'est décodée qu'une fois, et le total décodé sur
+    # tout l'APK est plafonné, sinon quelques Mo suffiraient à remplir la mémoire.
+    decoded, out = {}, []
     for o in offsets:
         if o not in decoded:
             p = base + o
@@ -54,9 +66,7 @@ def read_string_pool(buf, off):
                 size, encoding = 2 * n, 'utf-16-le'
             if p + size > end:
                 raise ValueError('pool de chaînes : chaîne hors du bloc')
-            budget -= size
-            if budget < 0:
-                raise ValueError('pool de chaînes : trop de texte à décoder')
+            budget.spend(size)
             decoded[o] = buf[p:p + size].decode(encoding, 'replace')
         out.append(decoded[o])
     return out
@@ -93,7 +103,7 @@ def decode_value(dtype, data, strings):
 
 # ---------- 3. resources.arsc : la table id -> valeur
 
-def read_resources(buf):
+def read_resources(buf, budget):
     """Renvoie {id: [(type, nom, valeur), ...]}, une valeur par configuration (langue, version...)."""
     res = {}
     _, header_size, size = struct.unpack_from('<HHI', buf, 0)
@@ -102,12 +112,14 @@ def read_resources(buf):
     while off < size:
         ctype, chs, csize = read_chunk_header(buf, off)
         if ctype == 0x0001:
-            global_strings = read_string_pool(buf, off)
+            global_strings = read_string_pool(buf, off, budget)
         elif ctype == 0x0200:
             pkg_id = struct.unpack_from('<I', buf, off + 8)[0]
             type_off, _, key_off = struct.unpack_from('<III', buf, off + 268)
-            type_names = read_string_pool(buf, off + type_off)
-            keys = read_string_pool(buf, off + key_off)
+            if not (chs <= type_off < csize and chs <= key_off < csize):
+                raise ValueError('paquet de ressources : pools hors du bloc')
+            type_names = read_string_pool(buf, off + type_off, budget)
+            keys = read_string_pool(buf, off + key_off, budget)
             p = off + chs
             while p < off + csize:
                 t, ths, tsize = read_chunk_header(buf, p)
@@ -146,14 +158,14 @@ def _read_type_chunk(buf, p, ths, pkg_id, type_names, keys, strings, res):
 
 # ---------- 4. Le XML binaire (AXML) -> arbre de dicts
 
-def read_axml(buf):
+def read_axml(buf, budget):
     """Renvoie la racine : {'tag', 'attrs': {nom: valeur}, 'children': []}."""
     _, header_size, size = struct.unpack_from('<HHI', buf, 0)
     off, strings, stack, root = header_size, [], [], None
     while off < size:
         ctype, chs, csize = read_chunk_header(buf, off)
         if ctype == 0x0001:
-            strings = read_string_pool(buf, off)
+            strings = read_string_pool(buf, off, budget)
         elif ctype == 0x0102:  # début d'élément
             _, name, attr_start, attr_size, attr_count = struct.unpack_from('<IIHHH', buf, off + chs)
             node = {'tag': strings[name], 'attrs': {}, 'children': []}
@@ -174,8 +186,9 @@ def read_axml(buf):
 class Apk:
     def __init__(self, path):
         self.zip = zipfile.ZipFile(path)
-        self.res = read_resources(self.read('resources.arsc'))
-        self.manifest = read_axml(self.read('AndroidManifest.xml'))
+        self.budget = Budget()
+        self.res = read_resources(self.read('resources.arsc'), self.budget)
+        self.manifest = read_axml(self.read('AndroidManifest.xml'), self.budget)
 
     def read(self, name):
         # zipfile s'arrête à la taille annoncée : la vérifier suffit contre une
@@ -278,7 +291,7 @@ def simulate(apk_path):
     apk = Apk(apk_path)
     phones = []
     for name, path in apk.layouts().items():
-        root = read_axml(apk.read(path))
+        root = read_axml(apk.read(path), apk.budget)
         phones.append(
             f'<div><h2>layout/{html.escape(name)}</h2><div class="phone"><div class="bar">12:00</div>'
             f'<div class="appbar">{html.escape(apk.label())}</div>'

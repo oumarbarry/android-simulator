@@ -20,7 +20,7 @@ print('ok')
 import struct
 zero_chunk = struct.pack('<HHI', 0x0003, 8, 16) + struct.pack('<HHI', 0x0001, 8, 0)
 try:
-    simu.read_axml(zero_chunk)
+    simu.read_axml(zero_chunk, simu.Budget())
     raise AssertionError('un bloc de taille 0 aurait dû être refusé')
 except ValueError:
     pass
@@ -42,11 +42,21 @@ def pool(count, offsets, strings_blob):
     return struct.pack('<HHIIIIII', 0x0001, header, header + len(body), count, 0, 0x100, start, 0) + body
 
 same = pool(100_000, [0] * 100_000, bytes([3, 3]) + b'abc\0')
-assert simu.read_string_pool(same, 0)[-1] == 'abc'
+assert simu.read_string_pool(same, 0, simu.Budget())[-1] == 'abc'
 outside = pool(1, [0], bytes([0x7F, 0x7F]) + b'abc')
 try:
-    simu.read_string_pool(outside, 0)
+    simu.read_string_pool(outside, 0, simu.Budget())
     raise AssertionError('une chaîne hors du bloc aurait dû être refusée')
 except ValueError:
     pass
 print('ok (pool de chaînes piégé)')
+
+# Le plafond vaut pour tout l'APK : deux pools qui se partagent le budget.
+shared = simu.Budget(limit=5)
+simu.read_string_pool(same, 0, shared)  # 3 octets
+try:
+    simu.read_string_pool(same, 0, shared)  # 3 de plus : dépasse 5
+    raise AssertionError('le budget partagé aurait dû être dépassé')
+except ValueError:
+    pass
+print('ok (budget partagé)')
