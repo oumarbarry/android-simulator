@@ -3,12 +3,18 @@
 Comme le simulateur iOS : rien n'est émulé, on réimplémente juste ce qu'il faut
 du côté « système » (lecture des ressources, mise en page des vues) sur le Mac.
 
-Usage : python3 simu.py app.apk [sortie.html]
+Usage :
+  python3 simu.py app.apk [sortie.html]   dessine les écrans dans un fichier HTML
+  python3 simu.py --run app.apk           lance l'app : http://localhost:8791, les boutons marchent
 """
 import html
+import json
 import struct
 import sys
 import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import dex
 
 # Un APK peut être piégé : chaque taille lue est vérifiée avant d'avancer, et
 # aucun fichier de l'archive n'est décompressé au-delà de MAX_FILE.
@@ -250,22 +256,28 @@ def render(apk, node, parent_horizontal=False):
         style.append(f'color:{css_color(a["textColor"])}')
     if css_size(a.get('textSize')):
         style.append(f'font-size:{css_size(a["textSize"])}')
+    if node.get('visibility') == 8:  # GONE
+        return ''
+    if node.get('visibility') == 4:  # INVISIBLE
+        style.append('visibility:hidden')
     s = ';'.join(style)
     text = html.escape(str(a.get('text', '')))
+    # Les vues de l'app qui tourne portent leur numéro : la page le renvoie au clic.
+    v = f' data-v="{node["_v"]}"' if '_v' in node else ''
 
     if tag in ('LinearLayout', 'FrameLayout', 'ScrollView', 'RelativeLayout', 'ConstraintLayout'):
         horizontal = a.get('orientation') == 0  # 0 = horizontal, 1 = vertical
         kids = ''.join(render(apk, c, horizontal) for c in node['children'])
-        return f'<div class="view {"row" if horizontal else "col"}" style="{s}">{kids}</div>'
+        return f'<div class="view {"row" if horizontal else "col"}"{v} style="{s}">{kids}</div>'
     if tag == 'Button':
-        return f'<button style="{s}">{text}</button>'
+        return f'<button{v} style="{s}">{text}</button>'
     if tag == 'EditText':
-        return f'<input style="{s}" placeholder="{html.escape(str(a.get("hint", "")))}">'
+        return f'<input{v} style="{s}" value="{text}" placeholder="{html.escape(str(a.get("hint", "")))}">'
     if tag == 'TextView':
-        return f'<div class="text" style="{s}">{text}</div>'
+        return f'<div class="text"{v} style="{s}">{text}</div>'
     if tag == 'ImageView':
-        return f'<div class="img" style="{s}">image</div>'
-    return f'<div class="unknown" style="{s}">&lt;{html.escape(tag)}&gt;</div>'
+        return f'<div class="img"{v} style="{s}">image</div>'
+    return f'<div class="unknown"{v} style="{s}">&lt;{html.escape(tag)}&gt;</div>'
 
 
 PAGE = """<!DOCTYPE html><meta charset="utf-8"><title>{title}</title>
@@ -299,7 +311,437 @@ def simulate(apk_path):
     return PAGE.format(title=html.escape(apk.label()), phones=''.join(phones))
 
 
+# ---------- 6. Le système Android imité : ce que le code de l'app appelle
+
+def java_str(vm, x):
+    """String.valueOf(x) en Java."""
+    if x is None:
+        return 'null'
+    if isinstance(x, bool):
+        return 'true' if x else 'false'
+    if isinstance(x, (int, str)):
+        return str(x)
+    if isinstance(x, dex.Obj):
+        m, _ = vm.find(x.cls, 'toString', '()Ljava/lang/String;')
+        return vm.run(m, [x]) if m else f'{x.cls[1:-1].replace("/", ".")}@{id(x) & 0xFFFFFF:x}'
+    return x.toString() if hasattr(x, 'toString') else str(x)
+
+
+def java_hash(text):
+    h, units = 0, text.encode('utf-16-le')
+    for unit in struct.unpack(f'<{len(units) // 2}H', units):
+        h = (31 * h + unit) & 0xFFFFFFFF
+    return dex.i32(h)
+
+
+def with_type(sig, args):
+    """Valeur Java -> Python selon le type déclaré : C (char), Z (booléen)."""
+    params = sig[1:sig.index(')')]
+    if params == 'C':
+        return chr(args[0])
+    if params == 'Z':
+        return bool(args[0])
+    return args[0]
+
+
+STRING_METHODS = {
+    'length': lambda t: len(t.encode('utf-16-le')) // 2,
+    'isEmpty': lambda t: len(t) == 0,
+    'trim': lambda t: t.strip(' \t\n\r\x0b\x0c\x00'),
+    'toString': lambda t: t,
+    'toUpperCase': lambda t, *_: t.upper(),
+    'toLowerCase': lambda t, *_: t.lower(),
+    'equals': lambda t, o: isinstance(o, str) and t == o,
+    'equalsIgnoreCase': lambda t, o: isinstance(o, str) and t.lower() == o.lower(),
+    'contains': lambda t, o: str(o) in t,
+    'startsWith': lambda t, o: t.startswith(o),
+    'endsWith': lambda t, o: t.endswith(o),
+    'concat': lambda t, o: t + o,
+    'indexOf': lambda t, o: t.find(o if isinstance(o, str) else chr(o)),
+    'charAt': lambda t, i: ord(t[i]) if 0 <= i < len(t) else (_ for _ in ()).throw(
+        dex.JavaError(f'StringIndexOutOfBoundsException: {i}')),
+    'substring': lambda t, a, b=None: t[a:b],
+    'hashCode': java_hash,
+}
+
+
+class StringBuilder:
+    JAVA = ('Ljava/lang/StringBuilder;', 'Ljava/lang/CharSequence;')
+
+    def __init__(self, vm):
+        self.vm, self.parts = vm, []
+
+    def init(self, sig, *args):
+        if args and isinstance(args[0], str):
+            self.parts.append(args[0])
+
+    def append(self, sig, *args):
+        self.parts.append(java_str(self.vm, with_type(sig, args)))
+        return self
+
+    def toString(self, sig=None):
+        return ''.join(self.parts)
+
+    def length(self, sig):
+        return len(self.toString())
+
+
+class View:
+    JAVA = ('Landroid/view/View;',)
+
+    def __init__(self, app, node):
+        self.app, self.node, self.listener = app, node, None
+
+    def setOnClickListener(self, sig, listener):
+        self.listener = listener
+
+    def setVisibility(self, sig, value):
+        self.node['visibility'] = value
+
+    def getVisibility(self, sig):
+        return self.node.get('visibility', 0)
+
+    def getId(self, sig):
+        ref = self.node['attrs'].get('id')
+        return ref[1] if isinstance(ref, tuple) else -1
+
+    def setEnabled(self, sig, on):
+        self.node['attrs']['enabled'] = bool(on)
+
+
+class TextView(View):
+    JAVA = ('Landroid/widget/TextView;',)
+
+    def setText(self, sig, value):
+        if isinstance(value, int) and sig == '(I)V':  # un identifiant de ressource : R.string.x
+            value = self.app.apk.resolve(('ref', value))
+        self.node['attrs']['text'] = java_str(self.app.vm, value)
+
+    def getText(self, sig):
+        return str(self.app.apk.resolve(self.node['attrs'].get('text', '')))
+
+    def setHint(self, sig, value):
+        self.node['attrs']['hint'] = self.app.apk.resolve(('ref', value)) if isinstance(value, int) else value
+
+
+class Button(TextView):
+    JAVA = ('Landroid/widget/Button;',)
+
+
+class EditText(TextView):
+    JAVA = ('Landroid/widget/EditText;',)
+
+
+class Toast:
+    JAVA = ('Landroid/widget/Toast;',)
+
+    def __init__(self, app, text):
+        self.app, self.text = app, text
+
+    def show(self, sig):
+        self.app.toasts.append(self.text)
+
+
+class Activity:
+    """La partie Android d'une Activity de l'app."""
+    JAVA = ('Landroid/app/Activity;', 'Landroid/content/Context;')
+
+    def __init__(self, app):
+        self.app = app
+
+    def init(self, sig, *args):
+        pass
+
+    def onCreate(self, sig, state):
+        pass
+
+    def setContentView(self, sig, layout):
+        self.app.inflate(layout)
+
+    def findViewById(self, sig, view_id):
+        return self.app.find_view(view_id)
+
+    def getString(self, sig, res_id):
+        return str(self.app.apk.resolve(('ref', res_id)))
+
+    def setTitle(self, sig, value):
+        self.app.title = str(self.app.apk.resolve(('ref', value))) if isinstance(value, int) else java_str(self.app.vm, value)
+
+
+VIEW_TYPES = {'TextView': TextView, 'Button': Button, 'EditText': EditText}
+
+
+class Natives:
+    """Ce que dex.VM demande au système : créer, appeler, tester un type."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def new(self, cls):
+        if cls == 'Ljava/lang/Object;':
+            return None
+        if cls == 'Ljava/lang/StringBuilder;':
+            return StringBuilder(self.app.vm)
+        if cls == 'Landroid/app/Activity;':
+            return Activity(self.app)
+        raise dex.JavaError(f'classe du système pas encore imitée : {cls}')
+
+    def is_instance(self, obj, t):
+        if t in ('Ljava/lang/Object;',):
+            return True
+        if isinstance(obj, str):
+            return t in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;')
+        return any(t in getattr(c, 'JAVA', ()) for c in type(obj).__mro__)
+
+    def fields(self, obj):
+        raise dex.JavaError(f'champ d’un objet du système : {obj}')
+
+    def static_field(self, cls, name):
+        raise dex.JavaError(f'champ du système pas encore imité : {cls}.{name}')
+
+    def method(self, target, name, sig, args, this):
+        if isinstance(target, str):
+            fn = STRING_METHODS.get(name)
+            if fn:
+                return fn(target, *args)
+        elif name == '<init>':
+            init = getattr(target, 'init', None)
+            return init(sig, *args) if init else None
+        else:
+            fn = getattr(target, name, None)
+            if callable(fn) and not name.startswith('_') and name not in ('init',):
+                return fn(sig, *args)
+        if name in ('toString', 'equals', 'hashCode'):
+            return self.object_method(this, name, sig, args)
+        raise dex.JavaError(f'méthode du système pas encore imitée : {name}{sig} sur {type(target).__name__}')
+
+    def object_method(self, obj, name, sig, args):
+        if name == '<init>':
+            return None
+        if name == 'toString':
+            return java_str(self.app.vm, obj) if not isinstance(obj, dex.Obj) else \
+                f'{obj.cls[1:-1].replace("/", ".")}@{id(obj) & 0xFFFFFF:x}'
+        if name == 'equals':
+            return obj is args[0]
+        if name == 'hashCode':
+            return id(obj) & 0x7FFFFFFF
+        raise dex.JavaError(f'méthode de java.lang.Object pas encore imitée : {name}{sig}')
+
+    def static(self, cls, name, sig, args):
+        app = self.app
+        if cls == 'Landroid/widget/Toast;' and name == 'makeText':
+            text = app.apk.resolve(('ref', args[1])) if sig.startswith('(Landroid/content/Context;I') else args[1]
+            return Toast(app, java_str(app.vm, text))
+        if cls == 'Ljava/lang/String;' and name == 'valueOf':
+            return java_str(app.vm, with_type(sig, args))
+        if cls == 'Ljava/lang/Integer;' and name == 'valueOf' and sig.startswith('(I'):
+            return args[0]
+        if cls == 'Ljava/lang/Integer;' and name == 'parseInt':
+            try:
+                return dex.i32(int(args[0].strip()))
+            except ValueError:
+                raise dex.JavaError(f'NumberFormatException: "{args[0]}"')
+        if cls == 'Ljava/lang/Integer;' and name == 'toString':
+            return str(args[0])
+        if cls == 'Landroid/text/TextUtils;' and name == 'isEmpty':
+            return args[0] is None or len(args[0]) == 0
+        if cls == 'Landroid/util/Log;':
+            print(f'Log.{name} {args[0]}: {args[1]}')
+            return 0
+        raise dex.JavaError(f'méthode du système pas encore imitée : {cls}->{name}{sig}')
+
+
+class App:
+    """Une app qui tourne : son code, son écran, ses messages."""
+
+    def __init__(self, apk_path):
+        self.apk = Apk(apk_path)
+        self.vm = dex.VM(dex.Dex(self.apk.read('classes.dex')), Natives(self))
+        self.root, self.views, self.toasts = None, [], []
+        self.title = self.apk.label()
+        self.error = None
+
+    def launcher_activity(self):
+        package = self.apk.manifest['attrs']['package']
+        app = next(c for c in self.apk.manifest['children'] if c['tag'] == 'application')
+        for activity in app['children']:
+            if activity['tag'] != 'activity':
+                continue
+            actions = [a['attrs'].get('name') for f in activity['children'] if f['tag'] == 'intent-filter'
+                       for a in f['children'] if a['tag'] == 'action']
+            if 'android.intent.action.MAIN' in actions:
+                name = activity['attrs']['name']
+                name = package + name if name.startswith('.') else name
+                return 'L' + name.replace('.', '/') + ';'
+        raise ValueError('aucune activité de lancement dans le manifeste')
+
+    def start(self):
+        self.guard(self._start)
+
+    def _start(self):
+        name = self.launcher_activity()
+        activity = self.vm.new(name)
+        init, _ = self.vm.find(name, '<init>', '()V')
+        if init:
+            self.vm.run(init, [activity])
+        self.vm.call(activity, 'onCreate', '(Landroid/os/Bundle;)V', [None])
+
+    def guard(self, fn):
+        """Comme Android : une exception non rattrapée arrête l'app, avec un message."""
+        self.vm.steps = 0
+        try:
+            fn()
+        except dex.JavaError as error:
+            self.error = str(error)
+        except Exception as error:  # bytecode mal formé : l'app plante, pas le simulateur
+            self.error = f'bytecode invalide ({type(error).__name__}: {error})'
+
+    def inflate(self, layout_id):
+        entries = self.apk.res.get(layout_id)
+        if not entries or entries[0][0] != 'layout':
+            raise dex.JavaError(f'layout introuvable : 0x{layout_id:08x}')
+        self.root = read_axml(self.apk.read(entries[-1][2]), self.apk.budget)
+        self.views = []
+
+        def walk(node):
+            node['_v'] = len(self.views)
+            self.views.append(VIEW_TYPES.get(node['tag'].split('.')[-1], View)(self, node))
+            for child in node['children']:
+                walk(child)
+        walk(self.root)
+
+    def find_view(self, view_id):
+        return next((v for v in self.views if v.node['attrs'].get('id') == ('ref', view_id)), None)
+
+    def click(self, index, inputs):
+        if self.error:
+            return
+        for i, value in inputs.items():  # ce que l'utilisateur a tapé dans les champs
+            if 0 <= i < len(self.views) and isinstance(self.views[i], EditText):
+                self.views[i].node['attrs']['text'] = str(value)[:10_000]
+        if 0 <= index < len(self.views) and self.views[index].listener is not None:
+            view = self.views[index]
+            self.guard(lambda: self.vm.call(view.listener, 'onClick', '(Landroid/view/View;)V', [view]))
+
+    def screen(self):
+        if self.error:
+            return f'<div class="crash"><b>{html.escape(self.title)} s’est arrêtée.</b><br>{html.escape(self.error)}</div>'
+        return render(self.apk, self.root) if self.root else ''
+
+
+RUN_PAGE = """<!DOCTYPE html><meta charset="utf-8"><title>{title}</title>
+<style>
+body{{margin:0;background:#20242a;font-family:Roboto,system-ui,sans-serif;display:grid;place-items:center;
+     min-height:100vh;color:#ddd}}
+.phone{{width:360px;height:740px;border-radius:36px;border:10px solid #0b0c0e;background:#fff;
+       overflow:hidden;display:flex;flex-direction:column;color:#1d1d1d;position:relative}}
+.bar{{background:#0b0c0e;color:#fff;font-size:12px;padding:6px 16px}}
+.appbar{{background:#1e6b52;color:#fff;padding:14px 16px;font-size:18px}}
+.screen{{flex:1;display:flex;flex-direction:column;overflow:auto}}
+.screen>.view{{flex:1}}
+.view{{display:flex;gap:8px;box-sizing:border-box}} .row{{flex-direction:row}} .col{{flex-direction:column}}
+button{{padding:10px;border:0;border-radius:20px;background:#e3e3e3;font-size:14px;text-transform:uppercase;cursor:pointer}}
+button:active{{filter:brightness(.9)}}
+input{{padding:10px 4px;border:0;border-bottom:2px solid #1e6b52;font-size:16px;background:transparent}}
+.img{{background:repeating-linear-gradient(45deg,#ddd 0 10px,#eee 10px 20px);display:grid;place-items:center;color:#888}}
+.crash{{margin:auto;padding:24px;text-align:center;line-height:1.5}}
+#toast{{position:absolute;left:50%;bottom:48px;transform:translateX(-50%);background:#323232;color:#fff;
+       padding:10px 16px;border-radius:20px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none}}
+#toast.show{{opacity:1}}
+</style>
+<div class="phone"><div class="bar">12:00</div><div class="appbar">{title}</div>
+<div class="screen">{screen}</div><div id="toast" role="status"></div></div>
+<script>
+const screen = document.querySelector('.screen')
+document.addEventListener('click', async e => {{
+  const target = e.target.closest('[data-v]')
+  if (!target || target.tagName === 'INPUT') return
+  const inputs = {{}}
+  for (const i of screen.querySelectorAll('input[data-v]')) inputs[i.dataset.v] = i.value
+  const res = await fetch('/click', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify({{ view: Number(target.dataset.v), inputs }}) }})
+  const out = await res.json()
+  screen.innerHTML = out.screen
+  document.title = out.title
+  document.querySelector('.appbar').textContent = out.title
+  for (const text of out.toasts) toast(text)
+}})
+let timer
+function toast(text) {{
+  const t = document.getElementById('toast')
+  t.textContent = text
+  t.classList.add('show')
+  clearTimeout(timer)
+  timer = setTimeout(() => t.classList.remove('show'), 2500)
+}}
+</script>"""
+
+
+def serve(apk_path, port=8791):
+    app = App(apk_path)
+    app.start()
+    allowed = {f'localhost:{port}', f'127.0.0.1:{port}'}
+
+    class Handler(BaseHTTPRequestHandler):
+        def send(self, code, body, kind):
+            data = body.encode()
+            self.send_response(code)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def allowed(self):
+            # Une page d'un autre site qui ferait pointer son nom vers cette machine est refusée.
+            if self.headers.get('Host') not in allowed:
+                self.send(403, 'refusé', 'text/plain; charset=utf-8')
+                return False
+            return True
+
+        def do_GET(self):
+            if not self.allowed():
+                return
+            if self.path != '/':
+                return self.send(404, 'introuvable', 'text/plain; charset=utf-8')
+            toasts, app.toasts = app.toasts, []
+            page = RUN_PAGE.format(title=html.escape(app.title), screen=app.screen())
+            if toasts:
+                page += f'<script>toast({json.dumps(toasts[-1])})</script>'
+            self.send(200, page, 'text/html; charset=utf-8')
+
+        def do_POST(self):
+            if not self.allowed():
+                return
+            if self.path != '/click' or self.headers.get('Origin') not in (f'http://{h}' for h in allowed):
+                return self.send(403, 'refusé', 'text/plain; charset=utf-8')
+            try:
+                size = int(self.headers.get('Content-Length', 0))
+                if not 0 < size <= 1 << 20:
+                    raise ValueError('taille')
+                event = json.loads(self.rfile.read(size))
+                inputs = {int(k): v for k, v in event.get('inputs', {}).items()}
+                app.click(int(event['view']), inputs)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return self.send(400, 'requête invalide', 'text/plain; charset=utf-8')
+            toasts, app.toasts = app.toasts, []
+            self.send(200, json.dumps({'screen': app.screen(), 'title': app.title, 'toasts': toasts}),
+                      'application/json')
+
+        def log_message(self, *args):
+            pass
+
+    print(f'{app.title} tourne : http://localhost:{port}')
+    HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+
+
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--run']:
+        try:
+            serve(sys.argv[2])
+        except (KeyError, struct.error, IndexError, ValueError, zipfile.BadZipFile) as error:
+            sys.exit(f'APK invalide : {error}')
+        except KeyboardInterrupt:
+            sys.exit(0)
     out = sys.argv[2] if len(sys.argv) > 2 else 'screen.html'
     try:
         page = simulate(sys.argv[1])

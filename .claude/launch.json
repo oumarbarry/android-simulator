@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "simulator",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["simu.py", "--run", "sample/hello.apk"],
+      "port": 8791
+    }
+  ]
+}

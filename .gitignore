@@ -3,3 +3,4 @@ __pycache__/
 *.apk
 sample/res.zip
 screen.html
+sample/build/

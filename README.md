@@ -15,14 +15,19 @@ Ce projet prend le chemin du simulateur, pour apprendre comment un APK est fait 
 - Décoder le XML binaire d'Android (manifeste et layouts).
 - Lire `resources.arsc`, la table des ressources : textes, couleurs, tailles, chemins des layouts.
 - Mettre en page `LinearLayout`, `FrameLayout`, `TextView`, `Button`, `EditText` et `ImageView` dans un faux téléphone en HTML.
+- Faire tourner le code de l'app : `dex.py` lit `classes.dex` et exécute son bytecode Dalvik (le code Java compilé pour Android), instruction par instruction. Les boutons réagissent, les champs se lisent, les textes changent.
 
-Il ne fait pas encore tourner le code de l'app : les boutons ne réagissent pas. La prochaine étape est d'interpréter le bytecode Dalvik (`classes.dex`).
+Ce que l'app appelle chez Android ou Java (`Activity`, `TextView`, `Toast`, `String`, `StringBuilder`...) n'est pas dans l'APK : le simulateur l'imite en Python, dans `simu.py`. Une méthode pas encore imitée arrête l'app avec un message qui la nomme : c'est la liste de ce qu'il reste à écrire.
+
+Pas encore géré : `try`/`catch`, plusieurs écrans (`Intent`), les valeurs initiales des champs `static final`, les méthodes du système qui prennent des nombres à virgule.
 
 ## Utiliser
 
 ```bash
-python3 simu.py app.apk screen.html
+python3 simu.py --run app.apk
 ```
+
+Ouvre `http://localhost:8791` : l'app tourne, on clique et on tape dedans. Pour seulement dessiner les écrans dans un fichier : `python3 simu.py app.apk screen.html`.
 
 Python 3, sans dépendance. L'APK est traité comme une donnée non fiable : tailles vérifiées, boucles de références coupées, fichiers trop gros refusés, textes échappés dans le HTML.
 
@@ -32,4 +37,4 @@ Python 3, sans dépendance. L'APK est traité comme une donnée non fiable : tai
 python3 test_simu.py
 ```
 
-Le test construit l'APK d'exemple de `sample/` avec `aapt2` (outils du SDK Android, chemin `~/Library/Android/sdk` sur Mac), vérifie le rendu, puis vérifie que des APK piégés sont refusés proprement.
+Le test construit l'APK d'exemple de `sample/` : `aapt2` pour les ressources, `javac` puis `d8` pour le code (outils du SDK Android, chemin `~/Library/Android/sdk` sur Mac, et `javac` fourni avec Android Studio). Il vérifie le rendu, clique dans l'app, puis vérifie que des APK et du bytecode piégés sont refusés proprement.

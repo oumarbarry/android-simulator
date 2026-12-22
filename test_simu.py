@@ -1,12 +1,22 @@
 # Reconstruit l'APK d'exemple puis vérifie que le simulateur le lit : python3 test_simu.py
 import os, subprocess
+import dex
 import simu
 
 B = os.path.expanduser('~/Library/Android/sdk/build-tools/36.1.0/aapt2')
 JAR = os.path.expanduser('~/Library/Android/sdk/platforms/android-36/android.jar')
+D8 = os.path.expanduser('~/Library/Android/sdk/build-tools/36.1.0/d8')
 subprocess.run([B, 'compile', '--dir', 'sample/res', '-o', 'sample/res.zip'], check=True)
-subprocess.run([B, 'link', '-I', JAR, '--manifest', 'sample/AndroidManifest.xml',
+subprocess.run([B, 'link', '-I', JAR, '--manifest', 'sample/AndroidManifest.xml', '--java', 'sample/build/gen',
                 'sample/res.zip', '-o', 'sample/hello.apk'], check=True)
+# Le code Java : javac le compile pour la JVM, d8 le traduit en bytecode Dalvik (classes.dex).
+java = [os.path.join(d, f) for top in ('sample/java', 'sample/build/gen') for d, _, fs in os.walk(top) for f in fs]
+subprocess.run(['javac', '--release', '17', '-nowarn', '-cp', JAR, '-d', 'sample/build/classes', *java], check=True)
+classes = [os.path.join(d, f) for d, _, fs in os.walk('sample/build/classes') for f in fs]
+subprocess.run([D8, '--min-api', '21', '--lib', JAR, '--output', 'sample/build', *classes], check=True)
+import zipfile
+with zipfile.ZipFile('sample/hello.apk', 'a') as z:
+    z.write('sample/build/classes.dex', 'classes.dex')
 
 apk = simu.Apk('sample/hello.apk')
 assert apk.label() == 'Hello Simu'
@@ -60,3 +70,35 @@ try:
 except ValueError:
     pass
 print('ok (budget partagé)')
+
+# L'app tourne : son code Java (bytecode Dalvik) réagit aux clics.
+app = simu.App('sample/hello.apk')
+app.start()
+assert app.error is None, app.error
+ids = {v.node['attrs']['id'][1]: v for v in app.views if 'id' in v.node['attrs']}
+by_name = {name: ids[i] for i, (t, name, _) in ((i, apk.res[i][0]) for i in ids)}
+title, name, go, cancel = by_name['title'], by_name['name'], by_name['go'], by_name['cancel']
+app.click(go.node['_v'], {})
+assert title.getText(None) == 'Salut toi', title.getText(None)
+app.click(go.node['_v'], {name.node['_v']: '  Oumar '})
+assert title.getText(None) == 'Salut Oumar !', title.getText(None)
+assert 'Salut Oumar !' in app.screen()
+app.click(cancel.node['_v'], {})
+assert title.getText(None) == 'Bonjour depuis un APK' and name.getText(None) == ''
+app.click(go.node['_v'], {})
+assert title.getText(None) == 'Salut toi', 'le compteur aurait dû repartir de zéro'
+print('ok (l’app réagit aux clics)')
+
+# Bytecode piégé : une boucle infinie et un registre inexistant arrêtent l'app, pas le simulateur.
+loop_forever = dex.Method('LX;', 'f', '()V', 'V', True, (1, 0, 0, 0, (0x0028,)))  # goto sur lui-même
+try:
+    dex.VM(None, None).run(loop_forever, [])
+    raise AssertionError('la boucle infinie aurait dû être coupée')
+except dex.JavaError:
+    pass
+bad_register = dex.Method('LX;', 'f', '()V', 'V', True, (1, 0, 0, 0, (0xFF0A,)))  # move-result v255
+app.vm.steps = 0
+app.guard(lambda: app.vm.run(bad_register, []))
+assert app.error and 'bytecode invalide' in app.error, app.error
+assert 's’est arrêtée' in app.screen()
+print('ok (bytecode piégé)')
