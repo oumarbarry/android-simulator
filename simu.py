@@ -677,6 +677,11 @@ function toast(text) {{
 </script>"""
 
 
+def script_json(value):
+    """JSON à placer dans une balise <script> : le texte de l'app ne doit pas pouvoir la fermer."""
+    return json.dumps(value).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+
+
 def serve(apk_path, port=8791):
     app = App(apk_path)
     app.start()
@@ -706,7 +711,7 @@ def serve(apk_path, port=8791):
             toasts, app.toasts = app.toasts, []
             page = RUN_PAGE.format(title=html.escape(app.title), screen=app.screen())
             if toasts:
-                page += f'<script>toast({json.dumps(toasts[-1])})</script>'
+                page += f'<script>toast({script_json(toasts[-1])})</script>'
             self.send(200, page, 'text/html; charset=utf-8')
 
         def do_POST(self):

@@ -1,5 +1,5 @@
 # Reconstruit l'APK d'exemple puis vérifie que le simulateur le lit : python3 test_simu.py
-import os, subprocess
+import json, os, subprocess
 import dex
 import simu
 
@@ -102,3 +102,8 @@ app.guard(lambda: app.vm.run(bad_register, []))
 assert app.error and 'bytecode invalide' in app.error, app.error
 assert 's’est arrêtée' in app.screen()
 print('ok (bytecode piégé)')
+
+# Un texte de l'app ne peut pas fermer la balise <script> de la page.
+assert '</script>' not in simu.script_json('</script><img src=x onerror=alert(1)>')
+assert json.loads(simu.script_json('a<b>&c')) == 'a<b>&c'
+print('ok (texte de l’app dans un script)')
