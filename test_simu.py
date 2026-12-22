@@ -107,3 +107,23 @@ print('ok (bytecode piégé)')
 assert '</script>' not in simu.script_json('</script><img src=x onerror=alert(1)>')
 assert json.loads(simu.script_json('a<b>&c')) == 'a<b>&c'
 print('ok (texte de l’app dans un script)')
+
+# Mémoire : une app qui gonfle un texte sans fin est arrêtée, pas le Mac.
+sb = simu.StringBuilder(app.vm)
+app.vm.allocated = 0
+try:
+    for _ in range(100):
+        sb.append('(Ljava/lang/String;)Ljava/lang/StringBuilder;', 'x' * (1 << 20))
+    raise AssertionError('le texte aurait dû être plafonné')
+except dex.JavaError as error:
+    assert 'OutOfMemoryError' in str(error)
+
+# Héritage en boucle refusé à la lecture du fichier.
+cyclic = dex.Dex.__new__(dex.Dex)
+cyclic.classes = {'LA;': dex.DexClass('LA;', 'LB;', []), 'LB;': dex.DexClass('LB;', 'LA;', [])}
+try:
+    cyclic.check_hierarchy()
+    raise AssertionError('l’héritage en boucle aurait dû être refusé')
+except ValueError:
+    pass
+print('ok (mémoire et héritage piégés)')

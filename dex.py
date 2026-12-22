@@ -15,6 +15,8 @@ NO_INDEX = 0xFFFFFFFF
 MAX_STEPS = 2_000_000   # instructions par événement : une boucle infinie ne bloque pas tout
 MAX_DEPTH = 200         # appels imbriqués
 MAX_ARRAY = 1 << 20     # éléments par tableau
+MAX_ALLOC = 64 << 20    # octets de textes et tableaux créés par événement
+MAX_LOAD = 64 << 20     # texte et code décodés à la lecture du fichier
 
 
 class JavaError(Exception):
@@ -106,6 +108,9 @@ class Dex:
         if buf[:4] != b'dex\n':
             raise ValueError("classes.dex : ce n'est pas un fichier dex")
         self.buf = buf
+        # Un fichier piégé peut faire pointer mille entrées vers le même gros bloc :
+        # chaque bloc n'est décodé qu'une fois et le total décodé est plafonné.
+        self.left, self.cache = MAX_LOAD, {}
         u32 = lambda off: struct.unpack_from('<I', buf, off)[0]
         sizes = struct.unpack_from('<12I', buf, 0x38)
         (n_str, o_str, n_type, o_type, n_proto, o_proto,
@@ -113,12 +118,7 @@ class Dex:
         if any(n > len(buf) for n in sizes[0::2]):
             raise ValueError('classes.dex : tailles incohérentes')
 
-        self.strings = []
-        for i in range(n_str):
-            off = u32(o_str + 4 * i)
-            _, start = uleb128(buf, off)
-            end = buf.index(b'\x00', start)
-            self.strings.append(mutf8(buf[start:end]))
+        self.strings = [self.once(('str', u32(o_str + 4 * i)), self.read_string) for i in range(n_str)]
         self.types = [self.strings[u32(o_type + 4 * i)] for i in range(n_type)]
 
         self.protos = []
@@ -145,14 +145,42 @@ class Dex:
             if data_off:
                 self.read_class_data(c, data_off)
             self.classes[c.name] = c
+        self.check_hierarchy()
         # ponytail: les valeurs initiales des champs static final (static_values) ne
         # sont pas lues ; <clinit> couvre le reste. À ajouter si une app en dépend.
+
+    def once(self, key, read):
+        if key not in self.cache:
+            value, size = read(key[1])
+            self.left -= size
+            if self.left < 0:
+                raise ValueError('classes.dex : trop de données à décoder')
+            self.cache[key] = value
+        return self.cache[key]
+
+    def read_string(self, off):
+        _, start = uleb128(self.buf, off)
+        end = self.buf.index(b'\x00', start)
+        return mutf8(self.buf[start:end]), end - start + 1
 
     def type_list(self, off):
         if not off:
             return []
-        n = struct.unpack_from('<I', self.buf, off)[0]
-        return [self.types[t] for t in struct.unpack_from(f'<{n}H', self.buf, off + 4)]
+
+        def read(off):
+            n = struct.unpack_from('<I', self.buf, off)[0]
+            return [self.types[t] for t in struct.unpack_from(f'<{n}H', self.buf, off + 4)], 2 * n + 4
+        return self.once(('types', off), read)
+
+    def check_hierarchy(self):
+        # Une classe qui hérite d'elle-même (A -> B -> A) ferait tourner l'interpréteur sans fin.
+        for c in self.classes.values():
+            seen, name = set(), c.name
+            while name in self.classes:
+                if name in seen:
+                    raise ValueError(f'classes.dex : héritage en boucle autour de {name}')
+                seen.add(name)
+                name = self.classes[name].superclass
 
     def read_class_data(self, c, off):
         counts = []
@@ -170,13 +198,14 @@ class Dex:
                 code_off, off = uleb128(self.buf, off)
                 idx += diff
                 _, name, sig, shorty = self.method_ids[idx]
-                code = None
-                if code_off:
-                    regs, ins, outs, tries, _, n = struct.unpack_from('<4HII', self.buf, code_off)
-                    if n > len(self.buf):
-                        raise ValueError('classes.dex : code trop long')
-                    code = (regs, ins, outs, tries, struct.unpack_from(f'<{n}H', self.buf, code_off + 16))
+                code = self.once(('code', code_off), self.read_code) if code_off else None
                 c.methods[(name, sig)] = Method(c.name, name, sig, shorty, bool(access & 0x8), code)
+
+    def read_code(self, off):
+        regs, ins, outs, tries, _, n = struct.unpack_from('<4HII', self.buf, off)
+        if n > len(self.buf):
+            raise ValueError('classes.dex : code trop long')
+        return (regs, ins, outs, tries, struct.unpack_from(f'<{n}H', self.buf, off + 16)), 2 * n
 
 
 # ---------- 2. Les objets de l'app
@@ -231,7 +260,13 @@ def float_op(op, a, b):
 class VM:
     def __init__(self, dex, natives):
         self.dex, self.natives = dex, natives
-        self.steps = self.depth = 0
+        self.steps = self.depth = self.allocated = 0
+
+    def charge(self, size):
+        """Compte la mémoire créée pendant l'événement en cours (remis à zéro avec steps)."""
+        self.allocated += size
+        if self.allocated > MAX_ALLOC:
+            raise JavaError('OutOfMemoryError')
 
     # --- classes et méthodes
 
@@ -263,9 +298,12 @@ class VM:
         if obj is None:
             return False
         if isinstance(obj, Obj):
-            todo = [obj.cls]
+            todo, seen = [obj.cls], set()
             while todo:
                 n = todo.pop()
+                if n in seen:  # une interface peut être atteinte par deux chemins
+                    continue
+                seen.add(n)
                 if n == type_name:
                     return True
                 c = self.app_class(n)
@@ -425,6 +463,7 @@ class VM:
                 size = r[b4]
                 if size < 0 or size > MAX_ARRAY:
                     raise JavaError(f'tableau de taille {size} refusé')
+                self.charge(size)
                 elem = dex.types[u(1)][1:]
                 r[a4] = [0 if elem in 'ZBSCIJFD' else None] * size if elem else []
                 pc += 2

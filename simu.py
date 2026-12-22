@@ -356,7 +356,7 @@ STRING_METHODS = {
     'contains': lambda t, o: str(o) in t,
     'startsWith': lambda t, o: t.startswith(o),
     'endsWith': lambda t, o: t.endswith(o),
-    'concat': lambda t, o: t + o,
+    'concat': lambda t, o: t + o,  # plafonné dans Natives.method
     'indexOf': lambda t, o: t.find(o if isinstance(o, str) else chr(o)),
     'charAt': lambda t, i: ord(t[i]) if 0 <= i < len(t) else (_ for _ in ()).throw(
         dex.JavaError(f'StringIndexOutOfBoundsException: {i}')),
@@ -369,21 +369,25 @@ class StringBuilder:
     JAVA = ('Ljava/lang/StringBuilder;', 'Ljava/lang/CharSequence;')
 
     def __init__(self, vm):
-        self.vm, self.parts = vm, []
+        self.vm, self.parts, self.size = vm, [], 0
 
     def init(self, sig, *args):
         if args and isinstance(args[0], str):
             self.parts.append(args[0])
 
     def append(self, sig, *args):
-        self.parts.append(java_str(self.vm, with_type(sig, args)))
+        piece = java_str(self.vm, with_type(sig, args))
+        self.vm.charge(len(piece))
+        self.size += len(piece)
+        self.parts.append(piece)
         return self
 
     def toString(self, sig=None):
+        self.vm.charge(self.size)
         return ''.join(self.parts)
 
     def length(self, sig):
-        return len(self.toString())
+        return self.size
 
 
 class View:
@@ -503,6 +507,7 @@ class Natives:
         if isinstance(target, str):
             fn = STRING_METHODS.get(name)
             if fn:
+                self.app.vm.charge(len(target) + sum(len(a) for a in args if isinstance(a, str)))
                 return fn(target, *args)
         elif name == '<init>':
             init = getattr(target, 'init', None)
@@ -588,7 +593,7 @@ class App:
 
     def guard(self, fn):
         """Comme Android : une exception non rattrapée arrête l'app, avec un message."""
-        self.vm.steps = 0
+        self.vm.steps = self.vm.allocated = 0
         try:
             fn()
         except dex.JavaError as error:
