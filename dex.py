@@ -163,8 +163,10 @@ class Dex:
         return self.cache[key]
 
     def signature(self, params, ret):
-        text = f'({"".join(params)}){self.types[ret]}'
-        return text, len(text)
+        size = sum(map(len, params)) + len(self.types[ret]) + 2
+        if size > self.left:  # vérifié avant de construire le texte, pas après
+            raise ValueError('classes.dex : trop de données à décoder')
+        return f'({"".join(params)}){self.types[ret]}', size
 
     def read_string(self, off):
         _, start = uleb128(self.buf, off)
@@ -182,18 +184,23 @@ class Dex:
 
     def check_hierarchy(self):
         # Une classe qui hérite d'elle-même (A -> B -> A) ferait tourner l'interpréteur sans fin.
-        # Chaque classe n'est parcourue qu'une fois : le contrôle reste rapide même sur mille classes.
-        done = set()
+        # Chaque classe n'est parcourue qu'une fois et garde sa vraie profondeur :
+        # le contrôle reste rapide et ne dépend pas de l'ordre des classes dans le fichier.
+        depth = {}
         for c in self.classes.values():
             chain, name = [], c.name
-            while name in self.classes and name not in done:
+            while name in self.classes and name not in depth:
                 if name in chain:
                     raise ValueError(f'classes.dex : héritage en boucle autour de {name}')
                 chain.append(name)
                 if len(chain) > MAX_HIERARCHY:
                     raise ValueError('classes.dex : héritage trop profond')
                 name = self.classes[name].superclass
-            done.update(chain)
+            base = depth.get(name, 0)
+            for k, n in enumerate(reversed(chain), 1):
+                depth[n] = base + k
+                if depth[n] > MAX_HIERARCHY:
+                    raise ValueError('classes.dex : héritage trop profond')
 
     def read_class_data(self, c, off):
         counts = []

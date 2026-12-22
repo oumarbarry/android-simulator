@@ -144,4 +144,13 @@ try:
     raise AssertionError('un héritage trop profond aurait dû être refusé')
 except ValueError:
     pass
+# Même chaîne, parents listés en premier : la profondeur doit quand même être vue.
+parents_first = dex.Dex.__new__(dex.Dex)
+n = dex.MAX_HIERARCHY + 5
+parents_first.classes = {f'LC{i};': dex.DexClass(f'LC{i};', f'LC{i + 1};', []) for i in reversed(range(n))}
+try:
+    parents_first.check_hierarchy()
+    raise AssertionError('un héritage trop profond aurait dû être refusé, parents en premier')
+except ValueError:
+    pass
 print('ok (constructeur et héritage profond)')
