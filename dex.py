@@ -17,6 +17,7 @@ MAX_DEPTH = 200         # appels imbriqués
 MAX_ARRAY = 1 << 20     # éléments par tableau
 MAX_ALLOC = 64 << 20    # octets de textes et tableaux créés par événement
 MAX_LOAD = 64 << 20     # texte et code décodés à la lecture du fichier
+MAX_HIERARCHY = 64      # profondeur d'héritage (Android en compte rarement plus de 10)
 
 
 class JavaError(Exception):
@@ -125,7 +126,10 @@ class Dex:
         for i in range(n_proto):
             shorty, ret, params_off = struct.unpack_from('<III', buf, o_proto + 12 * i)
             params = self.type_list(params_off)
-            self.protos.append((self.strings[shorty], f'({"".join(params)}){self.types[ret]}'))
+            if len(params) > 255:  # limite de Java
+                raise ValueError('classes.dex : trop de paramètres')
+            sig = self.once(('sig', (params_off, ret)), lambda key, p=params: self.signature(p, key[1]))
+            self.protos.append((self.strings[shorty], sig))
 
         self.fields = []   # (classe, nom)
         for i in range(n_field):
@@ -158,6 +162,10 @@ class Dex:
             self.cache[key] = value
         return self.cache[key]
 
+    def signature(self, params, ret):
+        text = f'({"".join(params)}){self.types[ret]}'
+        return text, len(text)
+
     def read_string(self, off):
         _, start = uleb128(self.buf, off)
         end = self.buf.index(b'\x00', start)
@@ -174,13 +182,18 @@ class Dex:
 
     def check_hierarchy(self):
         # Une classe qui hérite d'elle-même (A -> B -> A) ferait tourner l'interpréteur sans fin.
+        # Chaque classe n'est parcourue qu'une fois : le contrôle reste rapide même sur mille classes.
+        done = set()
         for c in self.classes.values():
-            seen, name = set(), c.name
-            while name in self.classes:
-                if name in seen:
+            chain, name = [], c.name
+            while name in self.classes and name not in done:
+                if name in chain:
                     raise ValueError(f'classes.dex : héritage en boucle autour de {name}')
-                seen.add(name)
+                chain.append(name)
+                if len(chain) > MAX_HIERARCHY:
+                    raise ValueError('classes.dex : héritage trop profond')
                 name = self.classes[name].superclass
+            done.update(chain)
 
     def read_class_data(self, c, off):
         counts = []

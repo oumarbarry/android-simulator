@@ -127,3 +127,21 @@ try:
 except ValueError:
     pass
 print('ok (mémoire et héritage piégés)')
+
+# Le texte de départ d'un StringBuilder compte aussi dans le plafond.
+app.vm.allocated = dex.MAX_ALLOC
+try:
+    simu.StringBuilder(app.vm).init('(Ljava/lang/String;)V', 'x')
+    raise AssertionError('le texte de départ aurait dû compter')
+except dex.JavaError:
+    pass
+
+# Héritage trop profond refusé, et le contrôle reste linéaire.
+deep = dex.Dex.__new__(dex.Dex)
+deep.classes = {f'LC{i};': dex.DexClass(f'LC{i};', f'LC{i + 1};', []) for i in range(dex.MAX_HIERARCHY + 5)}
+try:
+    deep.check_hierarchy()
+    raise AssertionError('un héritage trop profond aurait dû être refusé')
+except ValueError:
+    pass
+print('ok (constructeur et héritage profond)')

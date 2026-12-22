@@ -373,6 +373,8 @@ class StringBuilder:
 
     def init(self, sig, *args):
         if args and isinstance(args[0], str):
+            self.vm.charge(len(args[0]))
+            self.size += len(args[0])
             self.parts.append(args[0])
 
     def append(self, sig, *args):
