@@ -90,13 +90,13 @@ assert title.getText(None) == 'Salut toi', 'le compteur aurait dû repartir de z
 print('ok (l’app réagit aux clics)')
 
 # Bytecode piégé : une boucle infinie et un registre inexistant arrêtent l'app, pas le simulateur.
-loop_forever = dex.Method('LX;', 'f', '()V', 'V', True, (1, 0, 0, 0, (0x0028,)))  # goto sur lui-même
+loop_forever = dex.Method('LX;', 'f', '()V', 'V', True, (1, 0, 0, 0, (0x0028,)), None)  # goto sur lui-même
 try:
-    dex.VM(None, None).run(loop_forever, [])
+    dex.VM([], None).run(loop_forever, [])
     raise AssertionError('la boucle infinie aurait dû être coupée')
 except dex.JavaError:
     pass
-bad_register = dex.Method('LX;', 'f', '()V', 'V', True, (1, 0, 0, 0, (0xFF0A,)))  # move-result v255
+bad_register = dex.Method('LX;', 'f', '()V', 'V', True, (1, 0, 0, 0, (0xFF0A,)), None)  # move-result v255
 app.vm.steps = 0
 app.guard(lambda: app.vm.run(bad_register, []))
 assert app.error and 'bytecode invalide' in app.error, app.error
@@ -122,7 +122,7 @@ except dex.JavaError as error:
 cyclic = dex.Dex.__new__(dex.Dex)
 cyclic.classes = {'LA;': dex.DexClass('LA;', 'LB;', []), 'LB;': dex.DexClass('LB;', 'LA;', [])}
 try:
-    cyclic.check_hierarchy()
+    dex.check_hierarchy(cyclic.classes)
     raise AssertionError('l’héritage en boucle aurait dû être refusé')
 except ValueError:
     pass
@@ -140,7 +140,7 @@ except dex.JavaError:
 deep = dex.Dex.__new__(dex.Dex)
 deep.classes = {f'LC{i};': dex.DexClass(f'LC{i};', f'LC{i + 1};', []) for i in range(dex.MAX_HIERARCHY + 5)}
 try:
-    deep.check_hierarchy()
+    dex.check_hierarchy(deep.classes)
     raise AssertionError('un héritage trop profond aurait dû être refusé')
 except ValueError:
     pass
@@ -149,7 +149,7 @@ parents_first = dex.Dex.__new__(dex.Dex)
 n = dex.MAX_HIERARCHY + 5
 parents_first.classes = {f'LC{i};': dex.DexClass(f'LC{i};', f'LC{i + 1};', []) for i in reversed(range(n))}
 try:
-    parents_first.check_hierarchy()
+    dex.check_hierarchy(parents_first.classes)
     raise AssertionError('un héritage trop profond aurait dû être refusé, parents en premier')
 except ValueError:
     pass

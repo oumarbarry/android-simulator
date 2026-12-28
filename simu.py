@@ -563,7 +563,11 @@ class App:
 
     def __init__(self, apk_path):
         self.apk = Apk(apk_path)
-        self.vm = dex.VM(dex.Dex(self.apk.read('classes.dex')), Natives(self))
+        names, i = [], 1
+        while f'classes{i if i > 1 else ""}.dex' in self.apk.zip.namelist():
+            names.append(f'classes{i if i > 1 else ""}.dex')
+            i += 1
+        self.vm = dex.VM([self.apk.read(n) for n in names], Natives(self))
         self.root, self.views, self.toasts = None, [], []
         self.title = self.apk.label()
         self.error = None

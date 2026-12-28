@@ -15,7 +15,7 @@ Ce projet prend le chemin du simulateur, pour apprendre comment un APK est fait 
 - Décoder le XML binaire d'Android (manifeste et layouts).
 - Lire `resources.arsc`, la table des ressources : textes, couleurs, tailles, chemins des layouts.
 - Mettre en page `LinearLayout`, `FrameLayout`, `TextView`, `Button`, `EditText` et `ImageView` dans un faux téléphone en HTML.
-- Faire tourner le code de l'app : `dex.py` lit `classes.dex` et exécute son bytecode Dalvik (le code Java compilé pour Android), instruction par instruction. Les boutons réagissent, les champs se lisent, les textes changent.
+- Faire tourner le code de l'app : `dex.py` lit `classes.dex` (et `classes2.dex`, `classes3.dex`... pour les grosses apps) et exécute son bytecode Dalvik (le code Java compilé pour Android), instruction par instruction. Les boutons réagissent, les champs se lisent, les textes changent.
 
 Ce que l'app appelle chez Android ou Java (`Activity`, `TextView`, `Toast`, `String`, `StringBuilder`...) n'est pas dans l'APK : le simulateur l'imite en Python, dans `simu.py`. Une méthode pas encore imitée arrête l'app avec un message qui la nomme : c'est la liste de ce qu'il reste à écrire.
 

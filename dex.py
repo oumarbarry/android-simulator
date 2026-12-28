@@ -83,8 +83,9 @@ def mutf8(raw):
 
 
 class Method:
-    def __init__(self, cls, name, sig, shorty, static, code):
+    def __init__(self, cls, name, sig, shorty, static, code, dex):
         self.cls, self.name, self.sig, self.shorty, self.static = cls, name, sig, shorty, static
+        self.dex = dex  # les index du bytecode renvoient aux tables de son propre fichier
         self.registers = self.ins = 0
         self.insns = ()
         if code:
@@ -105,13 +106,13 @@ class DexClass:
 
 
 class Dex:
-    def __init__(self, buf):
+    def __init__(self, buf, left=MAX_LOAD):
         if buf[:4] != b'dex\n':
             raise ValueError("classes.dex : ce n'est pas un fichier dex")
         self.buf = buf
         # Un fichier piégé peut faire pointer mille entrées vers le même gros bloc :
         # chaque bloc n'est décodé qu'une fois et le total décodé est plafonné.
-        self.left, self.cache = MAX_LOAD, {}
+        self.left, self.cache = left, {}
         u32 = lambda off: struct.unpack_from('<I', buf, off)[0]
         sizes = struct.unpack_from('<12I', buf, 0x38)
         (n_str, o_str, n_type, o_type, n_proto, o_proto,
@@ -149,7 +150,7 @@ class Dex:
             if data_off:
                 self.read_class_data(c, data_off)
             self.classes[c.name] = c
-        self.check_hierarchy()
+        check_hierarchy(self.classes)
         # ponytail: les valeurs initiales des champs static final (static_values) ne
         # sont pas lues ; <clinit> couvre le reste. À ajouter si une app en dépend.
 
@@ -182,26 +183,6 @@ class Dex:
             return [self.types[t] for t in struct.unpack_from(f'<{n}H', self.buf, off + 4)], 2 * n + 4
         return self.once(('types', off), read)
 
-    def check_hierarchy(self):
-        # Une classe qui hérite d'elle-même (A -> B -> A) ferait tourner l'interpréteur sans fin.
-        # Chaque classe n'est parcourue qu'une fois et garde sa vraie profondeur :
-        # le contrôle reste rapide et ne dépend pas de l'ordre des classes dans le fichier.
-        depth = {}
-        for c in self.classes.values():
-            chain, name = [], c.name
-            while name in self.classes and name not in depth:
-                if name in chain:
-                    raise ValueError(f'classes.dex : héritage en boucle autour de {name}')
-                chain.append(name)
-                if len(chain) > MAX_HIERARCHY:
-                    raise ValueError('classes.dex : héritage trop profond')
-                name = self.classes[name].superclass
-            base = depth.get(name, 0)
-            for k, n in enumerate(reversed(chain), 1):
-                depth[n] = base + k
-                if depth[n] > MAX_HIERARCHY:
-                    raise ValueError('classes.dex : héritage trop profond')
-
     def read_class_data(self, c, off):
         counts = []
         for _ in range(4):
@@ -219,13 +200,49 @@ class Dex:
                 idx += diff
                 _, name, sig, shorty = self.method_ids[idx]
                 code = self.once(('code', code_off), self.read_code) if code_off else None
-                c.methods[(name, sig)] = Method(c.name, name, sig, shorty, bool(access & 0x8), code)
+                c.methods[(name, sig)] = Method(c.name, name, sig, shorty, bool(access & 0x8), code, self)
 
     def read_code(self, off):
         regs, ins, outs, tries, _, n = struct.unpack_from('<4HII', self.buf, off)
         if n > len(self.buf):
             raise ValueError('classes.dex : code trop long')
         return (regs, ins, outs, tries, struct.unpack_from(f'<{n}H', self.buf, off + 16)), 2 * n
+
+
+def check_hierarchy(classes):
+    # Une classe qui hérite d'elle-même (A -> B -> A) ferait tourner l'interpréteur sans fin.
+    # Chaque classe n'est parcourue qu'une fois et garde sa vraie profondeur :
+    # le contrôle reste rapide et ne dépend pas de l'ordre des classes dans le fichier.
+    depth = {}
+    for c in classes.values():
+        chain, name = [], c.name
+        while name in classes and name not in depth:
+            if name in chain:
+                raise ValueError(f'classes.dex : héritage en boucle autour de {name}')
+            chain.append(name)
+            if len(chain) > MAX_HIERARCHY:
+                raise ValueError('classes.dex : héritage trop profond')
+            name = classes[name].superclass
+        base = depth.get(name, 0)
+        for k, n in enumerate(reversed(chain), 1):
+            depth[n] = base + k
+            if depth[n] > MAX_HIERARCHY:
+                raise ValueError('classes.dex : héritage trop profond')
+
+
+def load_all(bufs):
+    """Une grosse app découpe son code en classes.dex, classes2.dex... Comme Android,
+    on les lit dans l'ordre et la première définition d'une classe gagne. Le plafond de
+    décodage est partagé : cent petits fichiers ne valent pas cent plafonds."""
+    dexes, left, classes = [], MAX_LOAD, {}
+    for buf in bufs:
+        d = Dex(buf, left)
+        left = d.left
+        dexes.append(d)
+        for name, c in d.classes.items():
+            classes.setdefault(name, c)
+    check_hierarchy(classes)  # une boucle peut traverser deux fichiers
+    return dexes, classes
 
 
 # ---------- 2. Les objets de l'app
@@ -278,8 +295,9 @@ def float_op(op, a, b):
 
 
 class VM:
-    def __init__(self, dex, natives):
-        self.dex, self.natives = dex, natives
+    def __init__(self, bufs, natives):
+        self.dexes, self.classes = load_all(bufs)
+        self.natives = natives
         self.steps = self.depth = self.allocated = 0
 
     def charge(self, size):
@@ -291,7 +309,7 @@ class VM:
     # --- classes et méthodes
 
     def app_class(self, name):
-        return self.dex.classes.get(name)
+        return self.classes.get(name)
 
     def ensure_init(self, name):
         c = self.app_class(name)
@@ -350,8 +368,8 @@ class VM:
             raise JavaError(f'{obj} ne répond pas à {name}{sig}')
         return self.run(m, [obj] + list(args))
 
-    def invoke(self, kind, method_idx, regs, frame):
-        cls_name, name, sig, shorty = self.dex.method_ids[method_idx]
+    def invoke(self, dex, kind, method_idx, regs, frame):
+        cls_name, name, sig, shorty = dex.method_ids[method_idx]
         raw = [frame[r] for r in regs]
         # Les long et double occupent deux registres : les natives n'en veulent qu'un.
         values, i = [], 0
@@ -409,7 +427,7 @@ class VM:
     def _run(self, m, args):
         if not m.insns:
             raise JavaError(f'méthode sans code : {m}')
-        code, dex = m.insns, self.dex
+        code, dex = m.insns, m.dex
         r = [None] * m.registers
         r[m.registers - m.ins:] = args[:m.ins]
         pc, result = 0, None
@@ -595,7 +613,7 @@ class VM:
                     regs = [u(2) >> (4 * k) & 0xF for k in range(min(count, 4))] + ([a4] if count == 5 else [])
                 else:
                     regs = list(range(u(2), u(2) + a8))
-                result = self.invoke(kind, u(1), regs, r)
+                result = self.invoke(dex, kind, u(1), regs, r)
                 pc += 3
             elif 0x7B <= op <= 0x8F:            # conversions et négations
                 v = r[b4]
