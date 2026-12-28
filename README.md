@@ -21,6 +21,18 @@ What the app calls in Android or Java (`Activity`, `TextView`, `Toast`, `String`
 
 Not handled yet: `try`/`catch`, multiple screens (`Intent`), initial values of `static final` fields, system methods that take floating point numbers. Apps built with Jetpack Compose call thousands of framework methods and do not run yet.
 
+## Experimental: the real Android framework
+
+`jvm/` takes a second road: instead of imitating Android, it runs the real Android 17 framework on the Mac's JVM, using layoutlib (the copy Android Studio ships for its layout previews, with native Skia graphics). It currently renders an APK layout with real widgets, themes and fonts:
+
+```bash
+jvm/run.sh sample/hello.apk main screen.png
+```
+
+Needs Android Studio installed in `/Applications`. Running the app's own code there is the next step.
+
+<img src="docs/layoutlib-hello.png" width="270" alt="Sample APK layout rendered by the real Android 17 framework">
+
 ## Usage
 
 ```bash
