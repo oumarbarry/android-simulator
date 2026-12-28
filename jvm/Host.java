@@ -73,17 +73,47 @@ public class Host {
         public ResourceNamespace getLayoutNamespace() { return ns; }
     }
 
+    // ---------- the only files the host reads: the APK and the framework's resources
+
+    static final int MAX_ENTRY = 64 << 20;
+    static Path frameworkRes;
+    static ZipFile apkZip, frameworkZip;
+
+    static byte[] read(ZipFile zip, String entry) throws IOException {
+        java.util.zip.ZipEntry e = zip.getEntry(entry);
+        if (e == null) throw new FileNotFoundException(entry);
+        try (InputStream in = zip.getInputStream(e)) {
+            byte[] b = in.readNBytes(MAX_ENTRY + 1); // bounded, whatever size the zip announces
+            if (b.length > MAX_ENTRY) throw new IOException(entry + " is too large");
+            return b;
+        }
+    }
+
+    // Paths look like "apk://app.apk!/res/x.xml" or "jar:///.../framework_res.jar!/res/x.xml".
+    // Anything else, a bare file path included, is refused.
+    static byte[] open(String path) throws IOException {
+        int bang = path.indexOf("!/");
+        if (bang < 0) throw new FileNotFoundException("refused: " + path);
+        String archive = path.substring(0, bang), entry = path.substring(bang + 2);
+        if (archive.startsWith("apk:")) return read(apkZip, entry);
+        Path file = Paths.get(archive.replaceFirst("^jar:(//)?", ""));
+        if (Files.exists(file) && file.toRealPath().equals(frameworkRes.toRealPath())) return read(frameworkZip, entry);
+        throw new FileNotFoundException("refused: " + path);
+    }
+
     // ---------- what layoutlib asks the host: classes, ids, layouts
 
     static class Callback extends LayoutlibCallback {
-        final ZipFile apk;
         final ResourceNamespace ns;
-        final Map<String, ZipFile> jars = new HashMap<>();
 
-        Callback(ZipFile apk, ResourceNamespace ns) { this.apk = apk; this.ns = ns; }
+        Callback(ResourceNamespace ns) { this.ns = ns; }
 
+        // A layout names its view classes: only View subclasses are created, and a class is
+        // checked before its static code runs.
         public Object loadView(String name, Class[] sig, Object[] args) throws Exception {
-            return Class.forName(name).getConstructor(sig).newInstance(args);
+            Class<?> c = Class.forName(name, false, Host.class.getClassLoader());
+            if (!android.view.View.class.isAssignableFrom(c)) throw new ClassNotFoundException(name + " is not a View");
+            return c.getConstructor(sig).newInstance(args);
         }
 
         public ResourceReference resolveResourceId(int id) { return appIds.get(id); }
@@ -98,9 +128,7 @@ public class Host {
 
         public ILayoutPullParser getParser(ResourceValue value) {
             try {
-                String path = value.getValue();
-                String entry = path.substring(path.indexOf("res/"));
-                return new LayoutParser(apk.getInputStream(apk.getEntry(entry)).readAllBytes(), ns);
+                return new LayoutParser(open(value.getValue()), ns);
             } catch (Exception e) {
                 System.err.println("layout not readable: " + value + " " + e);
                 return null;
@@ -113,17 +141,7 @@ public class Host {
         // Framework XML files (interpolators, drawables, menus) live inside framework_res.jar.
         public org.xmlpull.v1.XmlPullParser createXmlParserForFile(String fileName) {
             try {
-                InputStream in;
-                int bang = fileName.indexOf("!/");
-                if (bang >= 0) { // jar:///path/to/file.jar!/res/...
-                    String jar = fileName.substring(0, bang).replaceFirst("^jar:(//)?", "");
-                    ZipFile zip = jars.computeIfAbsent(jar, j -> {
-                        try { return new ZipFile(j); } catch (IOException e) { throw new UncheckedIOException(e); }
-                    });
-                    in = zip.getInputStream(zip.getEntry(fileName.substring(bang + 2)));
-                } else {
-                    in = new FileInputStream(fileName);
-                }
+                InputStream in = new ByteArrayInputStream(open(fileName));
                 KXmlParser parser = new KXmlParser();
                 parser.setFeature(KXmlParser.FEATURE_PROCESS_NAMESPACES, true);
                 parser.setInput(in, null);
@@ -140,21 +158,13 @@ public class Host {
 
     // Files the framework opens directly, like the 9-patch PNGs of its widgets.
     static class Assets extends AssetRepository {
-        final Map<String, ZipFile> jars = new HashMap<>();
-
         public boolean isSupported() { return true; }
 
         public InputStream openNonAsset(int cookie, String path, int mode) throws IOException {
-            int bang = path.indexOf("!/");
-            if (bang < 0) return new FileInputStream(path);
-            String jar = path.substring(0, bang).replaceFirst("^jar:(//)?", "");
-            ZipFile zip = jars.computeIfAbsent(jar, j -> {
-                try { return new ZipFile(j); } catch (IOException e) { throw new UncheckedIOException(e); }
-            });
-            return zip.getInputStream(zip.getEntry(path.substring(bang + 2)));
+            return new ByteArrayInputStream(open(path));
         }
 
-        public boolean isFileResource(String path) { return path.contains("!/") || new File(path).isFile(); }
+        public boolean isFileResource(String path) { return path.contains("!/"); }
     }
 
     static final ILayoutLog LOG = new ILayoutLog() {
@@ -172,8 +182,9 @@ public class Host {
         Path data = Paths.get(DATA);
 
         // 1. The framework's own resources (themes, styles, drawables of Android 17).
-        FrameworkResourceRepository framework = FrameworkResourceRepository.create(
-                data.resolve("framework_res.jar"), Set.of(), null, false);
+        frameworkRes = data.resolve("framework_res.jar");
+        frameworkZip = new ZipFile(frameworkRes.toFile());
+        FrameworkResourceRepository framework = FrameworkResourceRepository.create(frameworkRes, Set.of(), null, false);
 
         // 2. Boot layoutlib: native graphics (Skia), fonts, ICU, keyboard.
         Properties props = new Properties();
@@ -191,10 +202,14 @@ public class Host {
             throw new IllegalStateException("layoutlib did not start");
 
         // 3. The APK's resources and ids.
-        ZipFile apk = new ZipFile(apkPath);
+        ZipFile apk = apkZip = new ZipFile(apkPath);
+        // ApkResourceRepository reads the APK on its own: refuse oversized entries before it does.
+        // ponytail: trusts the sizes the zip announces for that one read; ours are bounded in read().
+        for (var e : Collections.list(apk.entries()))
+            if (e.getSize() < 0 || e.getSize() > MAX_ENTRY) throw new IOException(e.getName() + " is too large");
         ApkResourceRepository app = new ApkResourceRepository(apkPath, Host::resolveId);
         ResourceNamespace ns = app.getNamespaces().iterator().next();
-        readIds(apk.getInputStream(apk.getEntry("resources.arsc")).readAllBytes(), ns);
+        readIds(read(apk, "resources.arsc"), ns);
         System.err.println("app namespace: " + ns + ", ids: " + appIds.size());
 
         // 4. Resolve every resource for a phone configuration, with a Material theme.
@@ -208,7 +223,7 @@ public class Host {
                 ResourceReference.style(ResourceNamespace.ANDROID, "Theme.Material.Light.NoActionBar"));
 
         // 5. Inflate and draw the layout.
-        Callback callback = new Callback(apk, ns);
+        Callback callback = new Callback(ns);
         // The resource table picks the right file for this configuration (res/layout-v1/... for instance).
         ResourceValue layoutValue = resolver.getUnresolvedResource(new ResourceReference(ns, ResourceType.LAYOUT, layout));
         System.err.println("layout file: " + layoutValue.getValue());
