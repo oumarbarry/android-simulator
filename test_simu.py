@@ -154,3 +154,21 @@ try:
 except ValueError:
     pass
 print('ok (constructeur et héritage profond)')
+
+# Trop de fichiers classesN.dex : refusé avant de les charger en mémoire.
+import os, tempfile
+fd, many = tempfile.mkstemp(suffix='.apk')
+os.close(fd)
+with zipfile.ZipFile('sample/hello.apk') as zin, zipfile.ZipFile(many, 'w') as zout:
+    for n in zin.namelist():
+        zout.writestr(n, zin.read(n))
+    for i in range(2, simu.MAX_DEX + 3):
+        zout.writestr(f'classes{i}.dex', zin.read('classes.dex'))
+try:
+    simu.App(many)
+    raise AssertionError('trop de fichiers de code aurait dû être refusé')
+except ValueError:
+    pass
+finally:
+    os.remove(many)
+print('ok (plusieurs fichiers de code)')

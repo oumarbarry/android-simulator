@@ -19,6 +19,8 @@ import dex
 # Un APK peut être piégé : chaque taille lue est vérifiée avant d'avancer, et
 # aucun fichier de l'archive n'est décompressé au-delà de MAX_FILE.
 MAX_FILE = 64 << 20
+MAX_DEX = 32               # fichiers classesN.dex (une grosse app en a moins de 10)
+MAX_DEX_TOTAL = 128 << 20  # taille totale de ces fichiers une fois décompressés
 MAX_REF_HOPS = 20
 
 
@@ -563,10 +565,13 @@ class App:
 
     def __init__(self, apk_path):
         self.apk = Apk(apk_path)
-        names, i = [], 1
-        while f'classes{i if i > 1 else ""}.dex' in self.apk.zip.namelist():
-            names.append(f'classes{i if i > 1 else ""}.dex')
-            i += 1
+        # Chaque fichier est déjà plafonné à MAX_FILE : le total l'est aussi, sinon
+        # un APK piégé avec cent classesN.dex ferait charger cent fois le plafond.
+        entries, names = set(self.apk.zip.namelist()), []
+        while (n := f'classes{len(names) + 1 if names else ""}.dex') in entries:
+            names.append(n)
+        if len(names) > MAX_DEX or sum(self.apk.zip.getinfo(n).file_size for n in names) > MAX_DEX_TOTAL:
+            raise ValueError('APK : trop de code à charger')
         self.vm = dex.VM([self.apk.read(n) for n in names], Natives(self))
         self.root, self.views, self.toasts = None, [], []
         self.title = self.apk.label()
