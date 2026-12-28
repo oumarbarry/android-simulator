@@ -199,9 +199,14 @@ class Apk:
         self.manifest = read_axml(self.read('AndroidManifest.xml'), self.budget)
 
     def read(self, name):
-        # zipfile s'arrête à la taille annoncée : la vérifier suffit contre une
-        # « bombe zip » (quelques Mo qui se décompressent en plusieurs Go).
-        if self.zip.getinfo(name).file_size > MAX_FILE:
+        # zipfile coupe la sortie à la taille annoncée, et pour deflate il décompresse
+        # par petits morceaux : vérifier cette taille suffit contre une « bombe zip ».
+        # bzip2 et lzma, eux, décompressent tout d'un coup avant de couper : refusés
+        # (Android ne les utilise jamais dans un APK).
+        info = self.zip.getinfo(name)
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError(f'{name} : compression inconnue d’Android')
+        if info.file_size > MAX_FILE:
             raise ValueError(f'{name} est trop gros')
         return self.zip.read(name)
 

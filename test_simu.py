@@ -172,3 +172,18 @@ except ValueError:
 finally:
     os.remove(many)
 print('ok (plusieurs fichiers de code)')
+
+# Compression lzma (jamais utilisée par Android) : refusée, elle décompresserait tout d'un coup.
+fd, lz = tempfile.mkstemp(suffix='.apk')
+os.close(fd)
+with zipfile.ZipFile('sample/hello.apk') as zin, zipfile.ZipFile(lz, 'w') as zout:
+    for n in zin.namelist():
+        zout.writestr(n, zin.read(n), zipfile.ZIP_LZMA if n == 'classes.dex' else zipfile.ZIP_DEFLATED)
+try:
+    simu.App(lz)
+    raise AssertionError('la compression lzma aurait dû être refusée')
+except ValueError:
+    pass
+finally:
+    os.remove(lz)
+print('ok (compression refusée)')
