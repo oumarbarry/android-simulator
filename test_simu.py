@@ -187,3 +187,27 @@ except ValueError:
 finally:
     os.remove(lz)
 print('ok (compression refusée)')
+
+# Bombe zip : 64 Mo de zéros annoncés comme 1 000 octets. La lecture ne doit pas les décompresser.
+import struct, tracemalloc, zlib
+fd, bomb = tempfile.mkstemp(suffix='.apk')
+os.close(fd)
+with zipfile.ZipFile(bomb, 'w', zipfile.ZIP_DEFLATED) as z:
+    z.writestr('x.bin', bytes(64 << 20))
+raw = bytearray(open(bomb, 'rb').read())
+for sig, off in ((b'PK\x03\x04', 22), (b'PK\x01\x02', 24)):  # taille dans l'en-tête local et le répertoire
+    at = raw.find(sig)
+    struct.pack_into('<I', raw, at + off, 1000)
+open(bomb, 'wb').write(raw)
+fake = simu.Apk.__new__(simu.Apk)
+fake.zip = zipfile.ZipFile(bomb)
+tracemalloc.start()
+try:
+    fake.read('x.bin')
+except zipfile.BadZipFile:
+    pass  # la somme de contrôle ne colle pas : normal, seul le pic de mémoire compte
+peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+os.remove(bomb)
+assert peak < 8 << 20, f'bombe zip décompressée : {peak >> 20} Mo'
+print('ok (bombe zip)')
