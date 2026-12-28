@@ -1,40 +1,44 @@
 # Android Simulator
 
-Un mini simulateur Android : il ouvre un APK et dessine ses écrans en HTML, sans faire tourner Android.
+A small Android simulator: it opens an APK and draws its screens in HTML, without running Android.
 
-## Émulateur ou simulateur ?
+## Emulator or simulator?
 
-- Un **émulateur** (celui d'Android Studio) fait tourner un vrai Android complet sur une machine virtuelle.
-- Un **simulateur** (celui d'iOS chez Apple) ne fait pas tourner le vrai système : il réimplémente sur l'ordinateur ce dont l'app a besoin.
+- An **emulator** (the one in Android Studio) runs a full, real Android system in a virtual machine.
+- A **simulator** (Apple's iOS Simulator) does not run the real system: it reimplements on the computer what the app needs.
 
-Ce projet prend le chemin du simulateur, pour apprendre comment un APK est fait de l'intérieur.
+This project takes the simulator road, to learn how an APK works from the inside.
 
-## Ce qu'il sait faire
+## What it can do
 
-- Lire l'archive APK (un zip).
-- Décoder le XML binaire d'Android (manifeste et layouts).
-- Lire `resources.arsc`, la table des ressources : textes, couleurs, tailles, chemins des layouts.
-- Mettre en page `LinearLayout`, `FrameLayout`, `TextView`, `Button`, `EditText` et `ImageView` dans un faux téléphone en HTML.
-- Faire tourner le code de l'app : `dex.py` lit `classes.dex` (et `classes2.dex`, `classes3.dex`... pour les grosses apps) et exécute son bytecode Dalvik (le code Java compilé pour Android), instruction par instruction. Les boutons réagissent, les champs se lisent, les textes changent.
+- Read the APK archive (a zip).
+- Decode Android's binary XML (manifest and layouts).
+- Read `resources.arsc`, the resource table: strings, colors, dimensions, layout paths.
+- Lay out `LinearLayout`, `FrameLayout`, `TextView`, `Button`, `EditText` and `ImageView` in an HTML phone frame.
+- Run the app's code: `dex.py` reads `classes.dex` (plus `classes2.dex`, `classes3.dex`... for large apps) and executes its Dalvik bytecode (Java compiled for Android), one instruction at a time. Buttons react, fields can be read, text changes.
 
-Ce que l'app appelle chez Android ou Java (`Activity`, `TextView`, `Toast`, `String`, `StringBuilder`...) n'est pas dans l'APK : le simulateur l'imite en Python, dans `simu.py`. Une méthode pas encore imitée arrête l'app avec un message qui la nomme : c'est la liste de ce qu'il reste à écrire.
+What the app calls in Android or Java (`Activity`, `TextView`, `Toast`, `String`, `StringBuilder`...) is not in the APK: the simulator imitates it in Python, in `simu.py`. A method that is not imitated yet stops the app with a message naming it, so the list of what is left to write builds itself.
 
-Pas encore géré : `try`/`catch`, plusieurs écrans (`Intent`), les valeurs initiales des champs `static final`, les méthodes du système qui prennent des nombres à virgule.
+Not handled yet: `try`/`catch`, multiple screens (`Intent`), initial values of `static final` fields, system methods that take floating point numbers. Apps built with Jetpack Compose call thousands of framework methods and do not run yet.
 
-## Utiliser
+## Usage
 
 ```bash
 python3 simu.py --run app.apk
 ```
 
-Ouvre `http://localhost:8791` : l'app tourne, on clique et on tape dedans. Pour seulement dessiner les écrans dans un fichier : `python3 simu.py app.apk screen.html`.
+Open `http://localhost:8791`: the app runs, and you can click and type in it. To only draw the screens into a file: `python3 simu.py app.apk screen.html`.
 
-Python 3, sans dépendance. L'APK est traité comme une donnée non fiable : tailles vérifiées, boucles de références coupées, fichiers trop gros refusés, textes échappés dans le HTML.
+Python 3, no dependencies. The APK is treated as untrusted data: sizes are checked, reference loops are cut, oversized files and zip bombs are refused, and text is escaped in the HTML.
 
-## Tester
+## Tests
 
 ```bash
 python3 test_simu.py
 ```
 
-Le test construit l'APK d'exemple de `sample/` : `aapt2` pour les ressources, `javac` puis `d8` pour le code (outils du SDK Android, chemin `~/Library/Android/sdk` sur Mac, et `javac` fourni avec Android Studio). Il vérifie le rendu, clique dans l'app, puis vérifie que des APK et du bytecode piégés sont refusés proprement.
+The test builds the sample APK in `sample/`: `aapt2` for resources, then `javac` and `d8` for code (Android SDK tools, expected in `~/Library/Android/sdk` on a Mac, and the `javac` that ships with Android Studio). It checks the rendering, clicks through the app, then checks that trapped APKs and bytecode are refused cleanly.
+
+## License
+
+MIT
