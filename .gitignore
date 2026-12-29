@@ -4,3 +4,4 @@ __pycache__/
 sample/res.zip
 screen.html
 sample/build/
+.tools/

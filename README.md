@@ -23,15 +23,26 @@ Not handled yet: `try`/`catch`, multiple screens (`Intent`), initial values of `
 
 ## Experimental: the real Android framework
 
-`jvm/` takes a second road: instead of imitating Android, it runs the real Android 17 framework on the Mac's JVM, using layoutlib (the copy Android Studio ships for its layout previews, with native Skia graphics). It currently renders an APK layout with real widgets, themes and fonts:
+`jvm/` takes a second road: instead of imitating Android, it runs the real Android 17 framework on the Mac's JVM, using layoutlib (the copy Android Studio ships for its layout previews, with native Skia graphics).
+
+The app's own code runs too. dex2jar converts its DEX code into JVM classes, the launcher activity starts, and taps reach its click listeners:
 
 ```bash
-jvm/run.sh sample/hello.apk main screen.png
+jvm/get-dex2jar.sh                                              # once: downloads dex2jar, checksum pinned
+jvm/run.sh sample/hello.apk --run screen.png tap 700 426        # starts the app, taps Valider, writes screen-1.png
+jvm/run.sh sample/hello.apk main screen.png                     # only draws one layout
+jvm/test.sh                                                     # Valider twice, then Annuler
 ```
 
-Needs Android Studio installed in `/Applications`. Running the app's own code there is the next step.
+<img src="docs/layoutlib-run.png" width="320" alt="The sample app on the real Android 17 framework: start, Valider, Valider again, Annuler">
 
-<img src="docs/layoutlib-hello.png" width="270" alt="Sample APK layout rendered by the real Android 17 framework">
+How it works, and its limits today:
+
+- `android.app.Activity` needs the whole system server (window and activity managers), which does not run here. The app's activities are rewritten to extend a small stand-in instead, which only offers what the sample calls so far.
+- Apps that target Android 15 (SDK 35) or later draw under the status bar, as on a real phone; older targets sit below it.
+- Needs Android Studio in `/Applications`.
+
+**Only run APKs you trust with `--run`.** The app's code runs with your user's rights, like any program you start. The Python simulator above interprets the code instead, so a trapped APK cannot reach the Mac there.
 
 ## Usage
 
