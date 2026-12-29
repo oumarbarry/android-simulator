@@ -40,7 +40,8 @@ How it works, and its limits today:
 
 - The real `android.app.Activity` starts, with its real window. On a phone the system server (activity manager and other services, in another process) does that; here the steps are done by hand, and the services it calls answer with stand-ins that return nothing.
 - The app's own libraries (Kotlin, AndroidX, Compose) are loaded before the host's copies, and its private storage lives in `~/.android-simulator/<package>`.
-- Superbudget, a real Compose app, gets through its activity, AndroidX, Compose and ViewModel setup, then stops at its database: layoutlib's SQLite is an empty shell. A real SQLite is the next step.
+- layoutlib's SQLite is an empty shell. `jvm/Patch.java` rewrites it to call `jvm/SqliteNatives.java`, which runs the Mac's own SQLite through Java's foreign function API (no download).
+- Superbudget, a real Compose app with 15,000 classes, starts and draws its first screen. Still missing: the status bar insets (its content sits under the clock), its own fonts, and its native code (`.so` files are built for Android, not macOS).
 - Apps that target Android 15 (SDK 35) or later draw under the status bar, as on a real phone; older targets sit below it.
 - Needs Android Studio in `/Applications`.
 

@@ -21,6 +21,7 @@ import org.kxml2.io.KXmlParser;
 
 import javax.imageio.ImageIO;
 import java.io.*;
+import java.net.URL;
 import java.nio.file.*;
 import java.util.*;
 import java.util.zip.ZipFile;
@@ -157,6 +158,36 @@ public class Host {
             }
         }
 
+        // DEX does not say whether a static or private method lives in an interface (Kotlin puts some there),
+        // so dex2jar writes such calls as class calls, which the JVM refuses. They are marked back here.
+        final Map<String, Boolean> interfaces = new HashMap<>();
+
+        boolean isInterface(String owner) {
+            return interfaces.computeIfAbsent(owner, o -> {
+                byte[] c = classes.get(o + ".class");
+                if (c != null) return (new org.objectweb.asm.ClassReader(c).getAccess() & org.objectweb.asm.Opcodes.ACC_INTERFACE) != 0;
+                try {
+                    return Class.forName(o.replace('/', '.'), false, getParent()).isInterface();
+                } catch (ClassNotFoundException | LinkageError e) {
+                    return false;
+                }
+            });
+        }
+
+        class InterfaceCalls extends org.objectweb.asm.ClassVisitor {
+            InterfaceCalls(org.objectweb.asm.ClassVisitor next) { super(org.objectweb.asm.Opcodes.ASM9, next); }
+
+            public org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, super.visitMethod(access, name, desc, sig, ex)) {
+                    public void visitMethodInsn(int op, String owner, String m, String d, boolean itf) {
+                        if (!itf && (op == org.objectweb.asm.Opcodes.INVOKESTATIC || op == org.objectweb.asm.Opcodes.INVOKESPECIAL)
+                                && !owner.startsWith("[") && isInterface(owner)) itf = true;
+                        super.visitMethodInsn(op, owner, m, d, itf);
+                    }
+                };
+            }
+        }
+
         // layoutlib ships android.os.Build as android.os._Original_Build (Android Studio fills its values in);
         // the app's references are pointed there, as Android Studio does for its previews.
         static final org.objectweb.asm.commons.Remapper BUILD = new org.objectweb.asm.commons.Remapper(org.objectweb.asm.Opcodes.ASM9) {
@@ -166,11 +197,35 @@ public class Host {
             }
         };
 
+        // The app's Java resources (META-INF/services among them) come from the APK. Service lists come only
+        // from it: the host's would hand the app Android Studio's own plugins.
+        URL apkResource(String name) {
+            if (apkZip.getEntry(name) == null) return null;
+            try {
+                return java.net.URI.create("jar:" + new File(apkZip.getName()).toURI() + "!/" + name).toURL();
+            } catch (java.net.MalformedURLException | IllegalArgumentException e) {
+                return null;
+            }
+        }
+
+        public URL getResource(String name) {
+            URL u = apkResource(name);
+            return u != null ? u : super.getResource(name);
+        }
+
+        public Enumeration<URL> getResources(String name) throws IOException {
+            List<URL> all = new ArrayList<>();
+            URL u = apkResource(name);
+            if (u != null) all.add(u);
+            if (!name.startsWith("META-INF/services/")) all.addAll(Collections.list(super.getResources(name)));
+            return Collections.enumeration(all);
+        }
+
         protected Class<?> findClass(String name) throws ClassNotFoundException {
             byte[] b = classes.get(name.replace('.', '/') + ".class");
             if (b == null) throw new ClassNotFoundException(name);
             var w = new org.objectweb.asm.ClassWriter(0);
-            new org.objectweb.asm.ClassReader(b).accept(new org.objectweb.asm.commons.ClassRemapper(w, BUILD), 0);
+            new org.objectweb.asm.ClassReader(b).accept(new org.objectweb.asm.commons.ClassRemapper(new InterfaceCalls(w), BUILD), 0);
             b = w.toByteArray();
             return defineClass(name, b, 0, b.length);
         }
@@ -224,7 +279,7 @@ public class Host {
 
         AppStorage(android.content.Context base) {
             super(base);
-            root = new File(System.getProperty("user.home"), ".android-simulator/" + base.getPackageName());
+            root = new File(System.getProperty("user.home"), ".android-simulator/" + String.valueOf(base.getPackageName()).replaceAll("[^A-Za-z0-9._]", "_"));
         }
 
         File dir(String name) {
