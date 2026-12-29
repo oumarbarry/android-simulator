@@ -111,7 +111,6 @@ public class Host {
 
     static ClassLoader appLoader;
     static String activityName;
-    static Shim activity;
 
     // Converts every classes*.dex of the APK; the first definition of a class wins, as on Android.
     static Map<String, byte[]> convert(ZipFile apk) throws IOException {
@@ -119,7 +118,7 @@ public class Host {
         for (int i = 1; apk.getEntry(i == 1 ? "classes.dex" : "classes" + i + ".dex") != null; i++) {
             ByteArrayOutputStream jar = new ByteArrayOutputStream();
             com.googlecode.d2j.dex.Dex2jar.from(read(apk, i == 1 ? "classes.dex" : "classes" + i + ".dex"))
-                    .skipDebug(false).doTranslate(jar);
+                    .skipDebug(false).computeFrames(true).doTranslate(jar);
             // In memory, dex2jar writes [int length][class name][int length][class file], one pair per class.
             var in = new DataInputStream(new ByteArrayInputStream(jar.toByteArray()));
             while (in.available() > 0) {
@@ -130,75 +129,170 @@ public class Host {
         return classes;
     }
 
-    // Loads the converted classes. android.app.Activity is swapped for Shim: the framework's Activity
-    // needs the whole system server (window manager, activity manager) that does not run here.
+    // Loads the converted classes, the app's own copy first (see platform()).
     static class AppLoader extends ClassLoader {
         final Map<String, byte[]> classes;
-        final org.objectweb.asm.commons.Remapper swap = new org.objectweb.asm.commons.SimpleRemapper(org.objectweb.asm.Opcodes.ASM9,
-                Map.of("android/app/Activity", Shim.class.getName().replace('.', '/')));
 
         AppLoader(Map<String, byte[]> classes) {
             super(Host.class.getClassLoader());
             this.classes = classes;
         }
 
+        // As on Android, the platform's classes come first and the app cannot replace them. For everything
+        // else the app's own copy wins: the host's classpath holds Android Studio's Kotlin and AndroidX builds.
+        static boolean platform(String name) {
+            return name.startsWith("java.") || name.startsWith("javax.") || name.startsWith("dalvik.")
+                    || (name.startsWith("android.") && !name.startsWith("androidx.")) || name.startsWith("com.android.internal.")
+                    || name.startsWith("org.xmlpull.") || name.startsWith("org.json.") || name.startsWith("org.w3c.")
+                    || name.startsWith("org.xml.") || name.startsWith("sun.") || name.startsWith("jdk.");
+        }
+
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> c = findLoadedClass(name);
+                if (c == null && !platform(name) && classes.containsKey(name.replace('.', '/') + ".class")) c = findClass(name);
+                if (c == null) return super.loadClass(name, resolve);
+                if (resolve) resolveClass(c);
+                return c;
+            }
+        }
+
+        // layoutlib ships android.os.Build as android.os._Original_Build (Android Studio fills its values in);
+        // the app's references are pointed there, as Android Studio does for its previews.
+        static final org.objectweb.asm.commons.Remapper BUILD = new org.objectweb.asm.commons.Remapper(org.objectweb.asm.Opcodes.ASM9) {
+            public String map(String name) {
+                return name.equals("android/os/Build") || name.startsWith("android/os/Build$")
+                        ? "android/os/_Original_" + name.substring("android/os/".length()) : name;
+            }
+        };
+
         protected Class<?> findClass(String name) throws ClassNotFoundException {
             byte[] b = classes.get(name.replace('.', '/') + ".class");
             if (b == null) throw new ClassNotFoundException(name);
             var w = new org.objectweb.asm.ClassWriter(0);
-            new org.objectweb.asm.ClassReader(b).accept(new org.objectweb.asm.commons.ClassRemapper(w, swap), 0);
-            byte[] out = w.toByteArray();
-            return defineClass(name, out, 0, out.length);
+            new org.objectweb.asm.ClassReader(b).accept(new org.objectweb.asm.commons.ClassRemapper(w, BUILD), 0);
+            b = w.toByteArray();
+            return defineClass(name, b, 0, b.length);
         }
     }
 
-    // What the app's activities extend instead of android.app.Activity.
-    // ponytail: only what the sample calls; each missing method shows up as a NoSuchMethodError naming it.
-    public static class Shim extends android.view.ContextThemeWrapper {
-        android.widget.FrameLayout content;
-
-        void attach(android.content.Context base, android.widget.FrameLayout content) {
-            attachBaseContext(base);
-            this.content = content;
-        }
-
-        protected void onCreate(android.os.Bundle state) {}
-        protected void onStart() {}
-        protected void onResume() {}
-        protected void onPause() {}
-        protected void onStop() {}
-        protected void onDestroy() {}
-
-        public void setContentView(int layout) {
-            content.removeAllViews();
-            android.view.LayoutInflater.from(this).inflate(layout, content, true);
-        }
-
-        public void setContentView(android.view.View view) {
-            content.removeAllViews();
-            content.addView(view);
-        }
-
-        public <T extends android.view.View> T findViewById(int id) { return content.findViewById(id); }
-        public android.content.Intent getIntent() { return new android.content.Intent(android.content.Intent.ACTION_MAIN); }
-        public void runOnUiThread(Runnable r) { r.run(); }
-        public void finish() {}
-    }
-
-    // The one view layoutlib inflates: it starts the activity and holds what it shows.
+    // The one view layoutlib inflates. It starts the real android.app.Activity, then shows its window.
+    // Android's activity manager does that on a phone; it does not run here, so the steps are done by hand.
     static final String SCREEN = "dev.oumar.simulator.Screen";
     static final byte[] SCREEN_XML = ("<" + SCREEN + " xmlns:android=\"http://schemas.android.com/apk/res/android\""
             + " android:layout_width=\"match_parent\" android:layout_height=\"match_parent\"/>").getBytes();
+    static int appTheme;
 
     static class Screen extends android.widget.FrameLayout {
         Screen(android.content.Context context, android.util.AttributeSet attrs) throws Exception {
             super(context, attrs);
-            activity = (Shim) appLoader.loadClass(activityName).getDeclaredConstructor().newInstance();
-            activity.attach(context, this);
-            activity.onCreate(null);
-            activity.onStart();
-            activity.onResume();
+            fakeServices();
+            android.app.Application app = new android.app.Application();
+            context = new AppStorage(context);
+            call(android.content.ContextWrapper.class, app, "attachBaseContext", context);
+
+            var info = new android.content.pm.ActivityInfo();
+            info.applicationInfo = context.getApplicationInfo();
+            info.packageName = context.getPackageName();
+            info.name = activityName;
+            info.theme = appTheme;
+            var intent = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .setClassName(context.getPackageName(), activityName);
+
+            activity = (android.app.Activity) appLoader.loadClass(activityName).getDeclaredConstructor().newInstance();
+            java.lang.reflect.Method attach = null;
+            for (var m : android.app.Activity.class.getDeclaredMethods())
+                if (m.getName().equals("attach") && m.getParameterCount() == 19) attach = m;
+            attach.setAccessible(true);
+            attach.invoke(activity, context, null, new android.app.Instrumentation(), null, 0, app, intent, info,
+                    "", null, null, null, context.getResources().getConfiguration(), null, null, null, null, null, null);
+            if (appTheme != 0) activity.setTheme(appTheme);
+
+            call(android.app.Activity.class, activity, "performCreate", (android.os.Bundle) null);
+            call(android.app.Activity.class, activity, "performStart", "simulator");
+            call(android.app.Activity.class, activity, "performResume", false, "simulator");
+            addView(activity.getWindow().getDecorView());
         }
+    }
+
+    static android.app.Activity activity;
+
+    // The app's private storage (files, databases, preferences), which layoutlib does not provide.
+    // On a phone it is /data/data/<package>; here ~/.android-simulator/<package>.
+    static class AppStorage extends android.content.ContextWrapper {
+        final File root;
+
+        AppStorage(android.content.Context base) {
+            super(base);
+            root = new File(System.getProperty("user.home"), ".android-simulator/" + base.getPackageName());
+        }
+
+        File dir(String name) {
+            File d = new File(root, name);
+            d.mkdirs();
+            return d;
+        }
+
+        public File getDataDir() { return dir(""); }
+        public File getFilesDir() { return dir("files"); }
+        public File getNoBackupFilesDir() { return dir("no_backup"); }
+        public File getCacheDir() { return dir("cache"); }
+        public File getCodeCacheDir() { return dir("code_cache"); }
+        public File getDatabasePath(String name) { return new File(dir("databases"), name); }
+        public File getDir(String name, int mode) { return dir("app_" + name); }
+        public File getFileStreamPath(String name) { return new File(getFilesDir(), name); }
+        public File getExternalFilesDir(String type) { return dir("external" + (type == null ? "" : "/" + type)); }
+        public File getExternalCacheDir() { return dir("external_cache"); }
+        public android.content.Context getApplicationContext() { return this; }
+    }
+
+    // ---------- stand-ins for Android's system services (activity manager and friends), which run in
+    // another process on a phone. Each answers every call with nothing: null, 0 or false.
+    // ponytail: empty answers until an app needs a real one; each call is logged once to see which.
+
+    static final Set<String> seen = new HashSet<>();
+    static final Map<Class<?>, Object> EMPTY = Map.of(boolean.class, false, int.class, 0, long.class, 0L, float.class, 0f,
+            double.class, 0d, short.class, (short) 0, byte.class, (byte) 0, char.class, (char) 0);
+
+    static <T> T fake(Class<T> service) {
+        return service.cast(java.lang.reflect.Proxy.newProxyInstance(service.getClassLoader(), new Class<?>[]{service}, (proxy, m, args) -> {
+            if (m.getDeclaringClass() == Object.class) return m.getName().equals("equals") ? proxy == args[0] : m.getName().equals("hashCode") ? 0 : service.getSimpleName();
+            if (seen.add(service.getSimpleName() + "." + m.getName())) System.err.println("fake " + service.getSimpleName() + "." + m.getName());
+            return EMPTY.get(m.getReturnType()); // null for objects
+        }));
+    }
+
+    // Puts a stand-in into one of the framework's android.util.Singleton fields.
+    static void plant(Class<?> owner, String field, Object service) throws Exception {
+        var f = owner.getDeclaredField(field);
+        f.setAccessible(true);
+        var instance = android.util.Singleton.class.getDeclaredField("mInstance");
+        instance.setAccessible(true);
+        instance.set(f.get(null), service);
+    }
+
+    static void fakeServices() throws Exception {
+        // SQLite asks the disk's block size through statvfs, which layoutlib leaves empty: 4 KB, as on phones.
+        var page = android.database.sqlite.SQLiteGlobal.class.getDeclaredField("sDefaultPageSize");
+        page.setAccessible(true);
+        page.setInt(null, 4096);
+        android.app.ActivityClient.setActivityClientController(fake(android.app.IActivityClientController.class));
+        plant(android.app.ActivityTaskManager.class, "IActivityTaskManagerSingleton", fake(android.app.IActivityTaskManager.class));
+        plant(android.app.ActivityManager.class, "IActivityManagerSingleton", fake(android.app.IActivityManager.class));
+    }
+
+    // Calls a method the framework keeps for itself, found by name and argument count.
+    static Object call(Class<?> owner, Object target, String name, Object... args) throws Exception {
+        for (var m : owner.getDeclaredMethods())
+            if (m.getName().equals(name) && m.getParameterCount() == args.length) {
+                m.setAccessible(true);
+                try {
+                    return m.invoke(target, args);
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw e.getCause() instanceof Exception x ? x : e;
+                }
+            }
+        throw new NoSuchMethodException(owner.getName() + "." + name);
     }
 
     // Every text the screen shows, in order: what jvm/test.sh checks.
@@ -269,6 +363,8 @@ public class Host {
         // Framework XML files (interpolators, drawables, menus) live inside framework_res.jar.
         public org.xmlpull.v1.XmlPullParser createXmlParserForFile(String fileName) {
             try {
+                // The APK's XML is binary (compiled by aapt); the framework's own is plain text.
+                if (fileName.startsWith("apk:")) return new LayoutParser(open(fileName), ns);
                 InputStream in = new ByteArrayInputStream(open(fileName));
                 KXmlParser parser = new KXmlParser();
                 parser.setFeature(KXmlParser.FEATURE_PROCESS_NAMESPACES, true);
@@ -311,6 +407,12 @@ public class Host {
         return m.find() ? Integer.parseInt(m.group(1)) : fallback;
     }
 
+    static void save(RenderSession session, String file) throws Exception {
+        try (RecyclableImage image = session.getRecyclableImage()) {
+            ImageIO.write(image.getCopy(), "png", new File(file));
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         String apkPath = args[0], layout = args[1], out = args[2];
         Path data = Paths.get(DATA);
@@ -339,27 +441,35 @@ public class Host {
         ZipFile apk = apkZip = new ZipFile(apkPath);
         // ApkResourceRepository reads the APK on its own: refuse oversized entries before it does.
         // ponytail: trusts the sizes the zip announces for that one read; ours are bounded in read().
+        // assets/ and lib/ are skipped: it never opens them, and they hold large files (ML models, native code).
         for (var e : Collections.list(apk.entries()))
-            if (e.getSize() < 0 || e.getSize() > MAX_ENTRY) throw new IOException(e.getName() + " is too large");
-        ApkResourceRepository app = new ApkResourceRepository(apkPath, Host::resolveId);
-        ResourceNamespace ns = app.getNamespaces().iterator().next();
+            if (!e.getName().startsWith("assets/") && !e.getName().startsWith("lib/")
+                    && (e.getSize() < 0 || e.getSize() > MAX_ENTRY)) throw new IOException(e.getName() + " is too large");
+        // The app's ids first: its resources refer to each other while the repository loads them.
+        ResourceNamespace ns = ResourceNamespace.RES_AUTO;
         readIds(read(apk, "resources.arsc"), ns);
+        ApkResourceRepository app = new ApkResourceRepository(apkPath, Host::resolveId);
+        if (!app.getNamespaces().contains(ns)) throw new IllegalStateException("unexpected namespace " + app.getNamespaces());
         System.err.println("app namespace: " + ns + ", ids: " + appIds.size());
 
-        // 4. Resolve every resource for a phone configuration, with a Material theme.
+        // 4. Resolve every resource for a phone configuration.
         FolderConfiguration config = FolderConfiguration.getConfigForQualifierString("en-port-xxhdpi-v37");
         Map<ResourceNamespace, Map<ResourceType, ResourceValueMap>> all = new HashMap<>();
         for (ResourceRepository repo : List.of(framework, app)) {
             Table<ResourceNamespace, ResourceType, ResourceValueMap> t = ResourceRepositoryUtil.getConfiguredResources(repo, config);
             for (ResourceNamespace n : t.rowKeySet()) all.computeIfAbsent(n, k -> new EnumMap<>(ResourceType.class)).putAll(t.row(n));
         }
-        ResourceResolver resolver = ResourceResolver.create(all,
-                ResourceReference.style(ResourceNamespace.ANDROID, "Theme.Material.Light.NoActionBar"));
-
         // The SDK the app targets decides real behaviour, such as drawing under the status bar from 35 on.
-        String manifest = new String(BinaryXmlParser.decodeXml(read(apk, "AndroidManifest.xml"), id -> null), "UTF-8");
+        // References print as @0x7f0b0009, so the app's theme can be looked up by id.
+        String manifest = new String(BinaryXmlParser.decodeXml(read(apk, "AndroidManifest.xml"),
+                id -> String.format("@0x%08x", id)), "UTF-8");
         int minSdk = sdk(manifest, "minSdkVersion", 1), targetSdk = sdk(manifest, "targetSdkVersion", minSdk);
-        System.err.println("minSdk " + minSdk + ", targetSdk " + targetSdk);
+        var theme = java.util.regex.Pattern.compile("<application\\b[^>]*?android:theme=\"@0x([0-9a-f]{8})\"").matcher(manifest);
+        appTheme = theme.find() ? Integer.parseUnsignedInt(theme.group(1), 16) : 0;
+        ResourceReference themeRef = appTheme != 0 ? resolveId(appTheme) : null;
+        if (themeRef == null) themeRef = ResourceReference.style(ResourceNamespace.ANDROID, "Theme.Material.Light.NoActionBar");
+        System.err.println("minSdk " + minSdk + ", targetSdk " + targetSdk + ", theme " + themeRef.getName());
+        ResourceResolver resolver = ResourceResolver.create(all, themeRef);
 
         // 5. Inflate one layout, or start the app's launcher activity (--run).
         Callback callback = new Callback(ns);
@@ -395,9 +505,9 @@ public class Host {
         }
         result = session.render();
         if (!result.isSuccess()) System.err.println("render: " + result.getErrorMessage());
-        ImageIO.write(session.getRecyclableImage().getCopy(), "png", new File(out));
+        save(session, out);
         System.err.println("wrote " + out);
-        if (activity != null) System.out.println("texts: " + texts(activity.content));
+        if (activity != null) System.out.println("texts: " + texts(activity.getWindow().getDecorView()));
 
         // Then "tap X Y" pairs, in screen pixels: each one is pressed, released, and drawn to out-N.png.
         for (int i = 3, n = 1; i + 2 < args.length + 0 && args[i].equals("tap"); i += 3, n++) {
@@ -408,9 +518,9 @@ public class Host {
             result = session.render();
             if (!result.isSuccess()) System.err.println("render: " + result.getErrorMessage());
             String file = out.replaceFirst("(\\.png)?$", "-" + n + ".png");
-            ImageIO.write(session.getRecyclableImage().getCopy(), "png", new File(file));
+            save(session, file);
             System.err.println("tap " + x + "," + y + " -> " + file);
-            System.out.println("texts: " + texts(activity.content));
+            System.out.println("texts: " + texts(activity.getWindow().getDecorView()));
         }
         session.dispose();
         bridge.dispose();
